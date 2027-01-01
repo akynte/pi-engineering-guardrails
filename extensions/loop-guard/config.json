@@ -1,0 +1,20 @@
+{
+  "stream": { "windowChars": 8000, "dupRatio": 0.85, "memory": 2000 },
+  "toolArgs": { "windowChars": 24000, "dupRatio": 0.95, "memory": 2000 },
+  "tools": {
+    "noteIdentical": 3,
+    "blockIdentical": 5,
+    "stopIdentical": 8,
+    "pollingFactor": 3,
+    "noteEditFailures": 3,
+    "noteSameFailure": 3,
+    "stopSameFailure": 8
+  },
+  "forcedClose": { "note": 3, "stop": 6 },
+  "budget": { "checkpointOutputTokens": 150000, "maxOutputTokens": 400000, "maxTurns": 1000, "graceOutputTokens": 50000, "graceTurns": 10 },
+  "generationMaxMinutes": 45,
+  "maxRecoveries": 2,
+  "recoveryWindowMinutes": 10,
+  "recoveryRefillTurns": 25,
+  "recoveryEffort": "low"
+}
