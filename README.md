@@ -20,7 +20,7 @@ The [Pi coding agent](https://github.com/earendil-works/pi) setup I use every da
 | `.pi/services/searxng/` | Loopback-only search backend for `web_search` |
 | `ai-coding-env/templates/`, `.serena/`, `.config/systemd/`, `.pi/remote*` | Project templates, Serena settings, optional phone relay |
 
-See [installation](docs/installation.md) and [what is left out](docs/exclusions.md).
+See [architecture and workflow](docs/architecture.md), [installation](docs/installation.md) and [what is left out](docs/exclusions.md).
 
 ## Quick start
 
