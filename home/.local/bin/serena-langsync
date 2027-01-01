@@ -1,0 +1,522 @@
+#!@HOME@/.local/share/uv/tools/serena-agent/bin/python -I
+"""serena-langsync: keep a project's Serena language servers in step with its maintained languages.
+
+Runs with Serena's own interpreter in isolated mode (-I), so repository files are never imported.
+Uses Serena's installed registry (SolidLSP LanguageServerId), file matchers, project-config generator
+and dependency installer; it adds only:
+
+  * detection that requires a build manifest plus matching source files outside vendored,
+    generated, fixture, example and build directories (Serena's own auto-detection counts every
+    non-gitignored file and enables only the most common language);
+  * a readiness check before a language server is added, because Serena starts all configured
+    servers together and stops all of them when one fails;
+  * append-only, atomic, comment-preserving edits of .serena/project.yml under a lock.
+
+Usage:
+  serena-langsync sync [--cwd DIR] [--install] [--json]
+  serena-langsync patterns            manifest patterns used for cheap change detection
+
+Project overrides (optional) in .serena/langsync.yml:
+  auto: false                 # never change this project's language_servers
+  languages: [python]         # always consider these keys (validated against Serena's registry)
+  ignore_languages: [bash]    # never add these keys
+  exclude: ["tools/**"]       # extra path globs excluded from detection
+"""
+from __future__ import annotations
+
+import argparse
+import contextlib
+import fcntl
+import fnmatch
+import hashlib
+import io
+import json
+import logging
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+
+logging.disable(logging.CRITICAL)
+
+STATE_DIR = Path(os.environ.get("SERENA_LANGSYNC_STATE", Path.home() / ".cache" / "serena-langsync"))
+READY_TTL = 7 * 86400      # re-validate a ready language server weekly
+FAILED_TTL = 6 * 3600      # retry a failed install after 6 hours, never in a loop
+START_TIMEOUT = 120        # seconds for the start test of one language server
+INSTALL_TIMEOUT = 900      # seconds for one install
+MAX_FILES = 300_000
+
+# Trusted mapping: build manifest (basename regex) -> candidate Serena language-server keys.
+# A candidate is kept only if Serena's registry knows the key (non-experimental) and source files
+# matching that server's own file matcher exist under the manifest's directory.
+MANIFESTS: list[tuple[str, tuple[str, ...]]] = [
+    (r"go\.(mod|work)", ("go",)),
+    (r"(package|tsconfig|jsconfig)\.json", ("typescript", "vue", "svelte", "astro")),
+    (r"Cargo\.toml", ("rust",)),
+    (r"(pyproject\.toml|setup\.py|setup\.cfg|Pipfile|requirements([-_.][\w.-]*)?\.txt)", ("python",)),
+    (r"Package\.swift", ("swift",)),
+    (r"pubspec\.yaml", ("dart",)),
+    (r"(pom\.xml|build\.gradle(\.kts)?|settings\.gradle(\.kts)?)", ("java", "kotlin")),
+    (r"build\.sbt", ("scala",)),
+    (r"(CMakeLists\.txt|meson\.build|compile_commands\.json|configure\.ac|Makefile)", ("cpp",)),
+    (r".*\.(csproj|sln|slnx|fsproj|vbproj)|Directory\.Build\.props", ("csharp", "fsharp", "vbnet")),
+    (r"(Gemfile|.*\.gemspec)", ("ruby",)),
+    (r"composer\.json", ("php",)),
+    (r"mix\.exs", ("elixir",)),
+    (r"rebar\.config", ("erlang",)),
+    (r"build\.zig", ("zig",)),
+    (r"(.*\.cabal|stack\.yaml|cabal\.project)", ("haskell",)),
+    (r"(dune-project|.*\.opam)", ("ocaml",)),
+    (r"Project\.toml", ("julia",)),
+    (r"(deps\.edn|project\.clj)", ("clojure",)),
+    (r"elm\.json", ("elm",)),
+    (r"gleam\.toml", ("gleam",)),
+    (r"DESCRIPTION", ("r",)),
+    (r"(cpanfile|Makefile\.PL)", ("perl",)),
+    (r"lakefile\.(lean|toml)", ("lean4",)),
+]
+MANIFEST_RE = [(re.compile(rf"^(?:{p})$"), keys) for p, keys in MANIFESTS]
+
+# Directory names never treated as maintained source.
+EXCLUDED_DIRS = {
+    "node_modules", "vendor", "third_party", "thirdparty", "third-party", "external", "extern",
+    "_deps", ".venv", "venv", "env", "site-packages", "__pycache__", "dist", "build", "out",
+    "target", "bin", "obj", ".gradle", ".dart_tool", "Pods", "Carthage", "DerivedData", ".next",
+    ".nuxt", ".svelte-kit", "coverage", "testdata", "fixtures", "fixture", "__fixtures__",
+    "examples", "example", "samples", "sample", "docs", "doc", "benchmarks", "benchmark",
+    "bench-results", "generated", "__generated__", ".serena", ".pi", ".git", ".cache", "tmp",
+    "temp", ".tox", ".mypy_cache", ".pytest_cache", "bazel-out", ".terraform",
+}
+
+# Trusted installers for servers Serena expects on PATH. Official toolchain mechanisms only,
+# user-level targets, never sudo, never upgrading an existing install.
+EXTRA_INSTALLERS = {
+    "go": {
+        "needs": "go",
+        "cmd": ["go", "install", "golang.org/x/tools/gopls@latest"],
+        "env": {"GOBIN": str(Path.home() / ".local" / "bin"), "GOTOOLCHAIN": "local", "GOFLAGS": "-modcacherw"},
+        "why": "gopls via the Go module proxy, verified by the Go checksum database",
+    },
+    "rust": {
+        "needs": "rustup",
+        "cmd": ["rustup", "component", "add", "rust-analyzer"],
+        "env": {},
+        "why": "rust-analyzer as an official rustup component",
+    },
+}
+
+
+# ---------------------------------------------------------------------------- helpers
+
+def log(msg: str) -> None:
+    print(f"serena-langsync: {msg}", file=sys.stderr)
+
+
+@contextlib.contextmanager
+def file_lock(name: str, timeout: float):
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    fh = open(STATE_DIR / f"{name}.lock", "w")
+    deadline = time.time() + timeout
+    while True:
+        try:
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            break
+        except BlockingIOError:
+            if time.time() > deadline:
+                fh.close()
+                raise TimeoutError(f"lock {name} busy")
+            time.sleep(0.2)
+    try:
+        yield
+    finally:
+        fcntl.flock(fh, fcntl.LOCK_UN)
+        fh.close()
+
+
+def load_state() -> dict:
+    try:
+        return json.loads((STATE_DIR / "state.json").read_text())
+    except Exception:
+        return {}
+
+
+def save_state(state: dict) -> None:
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = STATE_DIR / f"state.json.{os.getpid()}"
+    tmp.write_text(json.dumps(state, indent=1, sort_keys=True))
+    os.replace(tmp, STATE_DIR / "state.json")
+
+
+def serena_version() -> str:
+    from importlib.metadata import version
+    return version("serena-agent")
+
+
+def registry_ids():
+    from solidlsp.ls_config import LanguageServerId
+    return {l.get_key(): l for l in LanguageServerId}
+
+
+def project_root(cwd: str) -> str | None:
+    from serena.cli import find_project_root
+    old = os.getcwd()
+    try:
+        os.chdir(cwd)
+        return find_project_root()
+    finally:
+        os.chdir(old)
+
+
+def list_files(root: str) -> list[str]:
+    """Repository files honouring .gitignore (tracked + untracked-not-ignored); bounded walk otherwise."""
+    if (Path(root) / ".git").exists() and shutil.which("git"):
+        try:
+            out = subprocess.run(
+                ["git", "-C", root, "ls-files", "-co", "--exclude-standard", "-z"],
+                capture_output=True, timeout=20, check=True,
+            ).stdout
+            return [p for p in out.decode("utf-8", "replace").split("\0") if p][:MAX_FILES]
+        except Exception as e:
+            log(f"git ls-files failed ({e}); walking the tree instead")
+    files: list[str] = []
+    for d, dirs, names in os.walk(root):
+        dirs[:] = [x for x in dirs if x not in EXCLUDED_DIRS]
+        rel = os.path.relpath(d, root)
+        for n in names:
+            files.append(n if rel == "." else f"{rel}/{n}")
+            if len(files) >= MAX_FILES:
+                return files
+    return files
+
+
+def read_overrides(root: str) -> dict:
+    p = Path(root) / ".serena" / "langsync.yml"
+    if not p.is_file():
+        return {}
+    from ruamel.yaml import YAML
+    try:
+        data = YAML(typ="safe").load(p.read_text()) or {}
+        return data if isinstance(data, dict) else {}
+    except Exception as e:
+        log(f"ignoring invalid {p}: {e}")
+        return {}
+
+
+def excluded(path: str, extra_globs: list[str]) -> bool:
+    parts = path.split("/")
+    if any(part in EXCLUDED_DIRS for part in parts[:-1]):
+        return True
+    return any(fnmatch.fnmatch(path, g) for g in extra_globs)
+
+
+# ---------------------------------------------------------------------------- detection
+
+def detect(root: str, overrides: dict) -> tuple[list[str], dict]:
+    ids = registry_ids()
+    extra = [str(g) for g in overrides.get("exclude", []) or []]
+    files = [f for f in list_files(root) if not excluded(f, extra)]
+
+    manifest_dirs: dict[str, set[str]] = {}
+    for f in files:
+        base = f.rsplit("/", 1)[-1]
+        d = f.rsplit("/", 1)[0] if "/" in f else ""
+        for rx, keys in MANIFEST_RE:
+            if rx.match(base):
+                for k in keys:
+                    manifest_dirs.setdefault(k, set()).add(d)
+
+    forced = [str(k) for k in overrides.get("languages", []) or []]
+    candidates = list(dict.fromkeys(list(manifest_dirs) + forced))
+    ignore = {str(k) for k in overrides.get("ignore_languages", []) or []}
+
+    def usable(key: str) -> bool:
+        l = ids.get(key)
+        return l is not None and not l.is_experimental() and key not in ignore
+
+    # Non-superset servers first, so e.g. Vue is added only for files TypeScript does not cover.
+    candidates = [k for k in candidates if usable(k)]
+    candidates.sort(key=lambda k: ids[k].is_superset_language())
+
+    evidence: dict[str, int] = {}
+    selected: list[str] = []
+    for key in candidates:
+        matcher = ids[key].get_source_fn_matcher()
+        dirs = manifest_dirs.get(key, {""})
+        others = [ids[k].get_source_fn_matcher() for k in selected]
+        n = 0
+        for f in files:
+            base = f.rsplit("/", 1)[-1]
+            if not matcher.is_relevant_filename(base):
+                continue
+            if any(o.is_relevant_filename(base) for o in others):
+                continue
+            if any(d == "" or f.startswith(d + "/") for d in dirs):
+                n += 1
+        if n > 0 or key in forced:
+            selected.append(key)
+            evidence[key] = n
+
+    # No manifest at all: fall back to the dominant programming language (Serena's own matchers).
+    if not selected:
+        from solidlsp.ls_config import LanguageServerId
+        counts: dict[str, int] = {}
+        recognised = 0
+        prim = [l for l in LanguageServerId.iter_all(include_experimental=False, include_secondary=False,
+                                                      include_non_programming_languages=False)
+                if l.get_key() not in ignore]
+        matchers = [(l.get_key(), l.get_source_fn_matcher()) for l in prim]
+        for f in files:
+            base = f.rsplit("/", 1)[-1]
+            hit = [k for k, m in matchers if m.is_relevant_filename(base)]
+            if hit:
+                recognised += 1
+                for k in hit:
+                    counts[k] = counts.get(k, 0) + 1
+        if counts:
+            top, n = max(counts.items(), key=lambda kv: (kv[1], not ids[kv[0]].is_superset_language()))
+            if n >= 3 and n / recognised >= 0.3:
+                selected.append(top)
+                evidence[top] = n
+    return selected, evidence
+
+
+# ---------------------------------------------------------------------------- project.yml
+
+def yml_path(root: str) -> Path:
+    return Path(root) / ".serena" / "project.yml"
+
+
+def read_configured(root: str) -> tuple[list[str] | None, str | None]:
+    p = yml_path(root)
+    if not p.is_file():
+        return None, None
+    from ruamel.yaml import YAML
+    data = YAML(typ="rt").load(p.read_text()) or {}
+    key = "language_servers" if "language_servers" in data else ("languages" if "languages" in data else "language_servers")
+    vals = data.get(key) or []
+    return [str(v) for v in vals], key
+
+
+def covered(key: str, configured: list[str], ids: dict) -> bool:
+    """A configured server covers `key` if it is the same or matches the same source files
+    (secondary servers such as python_ty, or supersets such as vue for typescript)."""
+    if key in configured:
+        return True
+    probe = {"go": "a.go", "typescript": "a.ts", "python": "a.py", "rust": "a.rs", "java": "A.java",
+             "kotlin": "a.kt", "csharp": "a.cs", "cpp": "a.cpp", "ruby": "a.rb", "php": "a.php",
+             "dart": "a.dart", "swift": "a.swift"}.get(key)
+    if not probe:
+        return False
+    for c in configured:
+        l = ids.get(c)
+        if l is not None and l.get_source_fn_matcher().is_relevant_filename(probe):
+            return True
+    return False
+
+
+def _insert_text(text: str, key: str, seq, new: list[str]) -> str | None:
+    """Insert list items as text, leaving every other byte of the file untouched."""
+    lines = text.splitlines(keepends=True)
+    key_re = re.compile(rf"^{key}:(\s*)(\[[^\]]*\])?(\s*#.*)?$")
+    idx = next((i for i, l in enumerate(lines) if key_re.match(l.rstrip("\n"))), None)
+    if idx is None:
+        return None
+    m = key_re.match(lines[idx].rstrip("\n"))
+    flow = m.group(2)
+    nl = "\n"
+    if flow is not None:                       # language_servers: [] / [go]  -> flow list
+        inner = flow[1:-1].strip()
+        items = ([inner] if inner else []) + new
+        lines[idx] = f"{key}: [{', '.join(items)}]{m.group(3) or ''}{nl}"
+        return "".join(lines)
+    if seq is not None and len(seq) > 0:       # block list: insert after the last item, same indent
+        last = seq.lc.data[len(seq) - 1][0]
+        indent = re.match(r"^(\s*)-", lines[last]).group(1) if re.match(r"^(\s*)-", lines[last]) else ""
+        ins = [f"{indent}- {k}{nl}" for k in new]
+        return "".join(lines[: last + 1] + ins + lines[last + 1:])
+    ins = [f"- {k}{nl}" for k in new]          # key with no items
+    return "".join(lines[: idx + 1] + ins + lines[idx + 1:])
+
+
+def write_languages(root: str, add: list[str]) -> bool:
+    """Append `add` to language_servers, preserving everything else. Atomic; no write if unchanged."""
+    p = yml_path(root)
+    from ruamel.yaml import YAML
+    text = p.read_text()
+    data = YAML(typ="rt").load(text) or {}
+    key = "language_servers" if "language_servers" in data else ("languages" if "languages" in data else "language_servers")
+    seq = data.get(key)
+    existing = [str(v) for v in (seq or [])]
+    new = [k for k in add if k not in existing]
+    if not new:
+        return False
+    out = _insert_text(text, key, seq, new) if key in data else text.rstrip("\n") + f"\n{key}:\n" + "".join(f"- {k}\n" for k in new)
+    # Verify the edit parses to exactly the intended list; otherwise refuse rather than guess.
+    check = YAML(typ="safe").load(out or "") or {}
+    if out is None or [str(v) for v in (check.get(key) or [])] != existing + new:
+        raise RuntimeError(f"could not update {key} in {p} safely; edit it by hand")
+    fd, tmp = tempfile.mkstemp(dir=p.parent, prefix=".project.yml.")
+    with os.fdopen(fd, "w") as fh:
+        fh.write(out)
+    os.chmod(tmp, p.stat().st_mode & 0o777)
+    os.replace(tmp, p)
+    return True
+
+
+def create_project_yml(root: str, langs: list[str]) -> None:
+    from serena.config.serena_config import ProjectConfig, SerenaConfig
+    ids = registry_ids()
+    ProjectConfig.autogenerate(root, SerenaConfig.from_config_file(), languages=[ids[k] for k in langs],
+                               save_to_disk=True)
+
+
+# ---------------------------------------------------------------------------- readiness
+
+def _start_test(ls_id) -> None:
+    from serena.config.serena_config import SerenaConfig, SerenaPaths
+    from solidlsp import SolidLanguageServer
+    from solidlsp.ls_config import LanguageServerConfig
+    from solidlsp.settings import SolidLSPSettings
+    try:
+        ls_settings = dict(SerenaConfig.from_config_file(generate_if_missing=False).ls_specific_settings)
+    except Exception:
+        ls_settings = {}
+    with tempfile.TemporaryDirectory(prefix="serena-langsync-") as tmp:
+        ls = SolidLanguageServer.create(
+            LanguageServerConfig(ls_id=ls_id), tmp,
+            solidlsp_settings=SolidLSPSettings(solidlsp_dir=SerenaPaths().serena_user_home_dir,
+                                               project_data_path=os.path.join(tmp, ".solidlsp"),
+                                               ls_specific_settings=ls_settings),
+        )
+        ls.install_dependencies()   # Serena's own installer (pinned versions, SHA-256 where defined)
+        err: list[BaseException] = []
+
+        def run():
+            try:
+                ls.start()
+            except BaseException as e:  # noqa: BLE001
+                err.append(e)
+
+        t = threading.Thread(target=run, daemon=True)
+        t.start()
+        t.join(START_TIMEOUT)
+        try:
+            ls.stop()
+        except Exception:
+            pass
+        if t.is_alive():
+            raise TimeoutError(f"start did not finish in {START_TIMEOUT}s")
+        if err:
+            raise err[0]
+
+
+def ensure_ready(key: str, allow_install: bool, state: dict) -> tuple[bool, str]:
+    ver = serena_version()
+    s = state.get(key) or {}
+    now = time.time()
+    if s.get("serena") == ver and s.get("status") == "ready" and now - s.get("ts", 0) < READY_TTL:
+        return True, "cached"
+    if s.get("serena") == ver and s.get("status") == "failed" and now - s.get("ts", 0) < FAILED_TTL:
+        return False, f"failed recently: {s.get('reason', '')}"
+    if not allow_install:
+        return False, "not verified yet (installs disabled for this project)"
+    ids = registry_ids()
+    with file_lock(f"install-{key}", INSTALL_TIMEOUT):
+        state.update(load_state())          # another session may have finished meanwhile
+        s = state.get(key) or {}
+        if s.get("serena") == ver and s.get("status") == "ready" and time.time() - s.get("ts", 0) < READY_TTL:
+            return True, "cached"
+        reason = ""
+        for attempt in (1, 2):
+            try:
+                _start_test(ids[key])
+                state[key] = {"status": "ready", "ts": time.time(), "serena": ver}
+                save_state(state)
+                return True, "verified" if attempt == 1 else "installed and verified"
+            except BaseException as e:  # noqa: BLE001
+                reason = f"{type(e).__name__}: {str(e).splitlines()[0][:300] if str(e) else ''}"
+            inst = EXTRA_INSTALLERS.get(key)
+            if attempt == 2 or not inst or not shutil.which(inst["needs"]):
+                break
+            log(f"installing for {key}: {inst['why']}")
+            try:
+                # Run outside the repository so its toolchain files cannot select or fetch a toolchain.
+                r = subprocess.run(inst["cmd"], env={**os.environ, **inst["env"]}, capture_output=True,
+                                   text=True, timeout=INSTALL_TIMEOUT, cwd=str(Path.home()))
+                if r.returncode != 0:
+                    reason = f"installer failed: {(r.stderr or r.stdout).strip().splitlines()[-1:]}"
+                    break
+            except Exception as e:  # noqa: BLE001
+                reason = f"installer failed: {e}"
+                break
+        state[key] = {"status": "failed", "ts": time.time(), "serena": ver, "reason": reason}
+        save_state(state)
+        return False, reason
+
+
+# ---------------------------------------------------------------------------- commands
+
+def cmd_sync(cwd: str, allow_install: bool) -> dict:
+    root = project_root(cwd)
+    if root is None:
+        return {"root": None, "changed": False, "note": "no git repository or Serena project here"}
+    overrides = read_overrides(root)
+    with file_lock("proj-" + hashlib.sha1(root.encode()).hexdigest()[:16], 60):
+        configured, _ = read_configured(root)
+        res = {"root": root, "changed": False, "added": [], "pending": {}, "configured": configured}
+        if overrides.get("auto") is False:
+            res["note"] = "auto: false in .serena/langsync.yml"
+            return res
+        detected, evidence = detect(root, overrides)
+        res["detected"] = evidence
+        ids = registry_ids()
+        state = load_state()
+        missing = [k for k in detected if not covered(k, configured or [], ids)]
+        ready = []
+        for k in missing:
+            ok, why = ensure_ready(k, allow_install, state)
+            if ok:
+                ready.append(k)
+            else:
+                res["pending"][k] = why
+        if configured is None:
+            create_project_yml(root, ready)
+            res["changed"] = True
+            res["created"] = True
+        elif ready:
+            res["changed"] = write_languages(root, ready)
+        res["added"] = ready
+        res["configured"], _ = read_configured(root)
+        return res
+
+
+def main() -> int:
+    # A language server may never trigger a compiler or SDK download.
+    os.environ["GOTOOLCHAIN"] = "local"
+    os.environ["RUSTUP_AUTO_INSTALL"] = "0"
+    ap = argparse.ArgumentParser(prog="serena-langsync")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    s = sub.add_parser("sync")
+    s.add_argument("--cwd", default=os.getcwd())
+    s.add_argument("--install", action="store_true", help="allow verified installs (trusted projects only)")
+    s.add_argument("--json", action="store_true")
+    sub.add_parser("patterns")
+    a = ap.parse_args()
+    if a.cmd == "patterns":
+        print(json.dumps({"manifests": [p for p, _ in MANIFESTS], "excluded_dirs": sorted(EXCLUDED_DIRS)}))
+        return 0
+    try:
+        res = cmd_sync(os.path.abspath(a.cwd), a.install)
+    except Exception as e:  # noqa: BLE001
+        res = {"error": f"{type(e).__name__}: {e}", "changed": False}
+    print(json.dumps(res) if a.json else json.dumps(res, indent=1))
+    return 0 if "error" not in res else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,27 @@
+# Local search backend for Pi's web_search (pi-essentials.json -> web.search.searxngUrl).
+# Upgrade: docker pull searxng/searxng:latest, put the new digest below, then
+#   docker compose up -d && ./check.sh
+name: pi-searxng
+services:
+  searxng:
+    image: searxng/searxng:2026.12.23-83df62b08@sha256:12a3ae4fb007c08a874606c05d9ba6d1a54e071c7dd1774c7929b3a4e53c8464
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8888:8080"   # loopback only: no login and no rate limiter
+    volumes:
+      - ./settings.yml:/etc/searxng/settings.yml:ro
+      - cache:/var/cache/searxng
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 512m
+    pids_limit: 256
+    logging:
+      driver: json-file
+      options: { max-size: "5m", max-file: "3" }
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=5)"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 20s
+volumes:
+  cache:

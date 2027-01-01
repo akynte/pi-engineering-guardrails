@@ -1,0 +1,23 @@
+{
+	 "//": "Static type-check config for this extension. Paths point at the installed Pi release; update the release directory when Pi upgrades (tsc --noEmit -p tsconfig.json).",
+	"compilerOptions": {
+		"target": "ES2022",
+		"module": "ESNext",
+		"moduleResolution": "Bundler",
+		"lib": ["ES2022"],
+		"strict": true,
+		"noEmit": true,
+		"allowImportingTsExtensions": true,
+		"verbatimModuleSyntax": true,
+		"skipLibCheck": true,
+		"types": ["node"],
+		"typeRoots": ["../../install/releases/1.10.0/node_modules/@types"],
+		"paths": {
+			"@earendil-works/pi-coding-agent": [
+				"../../install/releases/1.10.0/node_modules/@earendil-works/pi-coding-agent/dist/index.d.ts"
+			],
+			"typebox": ["../../install/releases/1.10.0/node_modules/typebox/build/index.d.mts"]
+		}
+	},
+	"include": ["./index.ts", "./logic.ts", "./tests/*.ts"]
+}

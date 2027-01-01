@@ -1,0 +1,47 @@
+#!/bin/sh
+# Pi's shell (settings.json "shellPath"): runs every Pi bash-tool / !command in its own systemd
+# user scope with a memory ceiling, so a runaway command is OOM-killed alone instead of filling
+# RAM + swap and taking down the Strata engine and the desktop.
+#
+# Why (2026-12-12 15:17): a model-written GGUF parser desynced and f.read() a ~21 GB file into
+# memory; with the engine holding ~45 GB, RAM and all 32 GB swap filled, the desktop froze and
+# the kernel OOM-killed strata-host. (python3 had 15.6 GB RSS + 19.8 GB swap.)
+#
+# Knobs: PI_TOOL_MEM_MAX (default 8G), PI_TOOL_SWAP_MAX (default 2G), PI_TOOL_MEM_CAP=0 disables.
+# Exit 137 means the command ended by SIGKILL. That can be the memory cap, a forced stop after the
+# wall-clock limit, or a kill from elsewhere; pi-tool-run names the cause on stderr when it has evidence.
+#
+# Wall-clock limit (2026-12-15): a Pi command `grep -l RELEASE docs/*` hung for 5 h because a
+# sandbox probe had left a named pipe (FIFO, docs/probe3.txt) there: opening a FIFO for reading
+# blocks until a writer appears, and Pi's bash tool has no default timeout, so the whole agent
+# sat at "Working". Every command now gets PI_TOOL_TIMEOUT seconds (default 7200 = 2 h,
+# 0 disables). pi-tool-run enforces it: SIGTERM to every process of the command's session, SIGKILL
+# after PI_TOOL_KILL_AFTER seconds (default 30). Exit 124, or 137 if the command had to be killed.
+# The same supervisor makes cancellation complete: Pi's SIGKILL to the process group cannot reach
+# commands in another group, so a guard process stops the rest of the session. Processes started with
+# nohup/setsid and left running are not affected once the command itself has returned.
+#
+# Hidden pipe failures (2026-12-31): pi-pipe-status.bash, next to this file, reports a command whose
+# failure a pipe hid (`go test | tail; echo $?` says 0). It never changes output or exit codes.
+# PI_PIPE_STATUS=0 disables it.
+PS_HOOK=$(dirname "$0")/pi-pipe-status.bash
+if [ "${PI_PIPE_STATUS:-1}" != "0" ] && [ -z "${BASH_ENV:-}" ] && [ -r "$PS_HOOK" ]; then
+  export BASH_ENV="$PS_HOOK"
+fi
+export PI_TOOL_SHELL=1   # lets tools such as `qwen4` refuse to stop the server Pi runs on
+MEM=${PI_TOOL_MEM_MAX:-8G}
+SWAP=${PI_TOOL_SWAP_MAX:-2G}
+T=${PI_TOOL_TIMEOUT:-7200}
+set -- /bin/bash "$@"
+if [ "${PI_TOOL_MEM_CAP:-1}" != "0" ] && [ -S "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/bus" ] \
+   && command -v systemd-run >/dev/null 2>&1; then
+  # Since version 258, systemd-run rewrites ${name}, $$ and a leading $name in the command it is given
+  # (2026-12-31: `rm -rf "${d}/old"` reached bash as `rm -rf /old`). The command must arrive unchanged.
+  set -- systemd-run --user --scope --quiet --collect --expand-environment=no \
+    -p MemoryMax="$MEM" -p MemorySwapMax="$SWAP" -p OOMPolicy=continue -- "$@"
+fi
+RUN=$(dirname "$0")/pi-tool-run
+if [ ! -x /usr/bin/python3 ] || [ ! -r "$RUN" ]; then
+  echo "pi-bash-capped: refusing to run: /usr/bin/python3 or $RUN is missing." >&2; exit 126
+fi
+exec /usr/bin/python3 -I -S "$RUN" "$T" "${PI_TOOL_KILL_AFTER:-30}" "$@"

@@ -4,8 +4,8 @@ Contributions should include a focused explanation of the user-visible behavior 
 
 Before opening a pull request:
 
-1. Run the documented formatting, type, package, and test checks.
-2. Verify that the package allowlist contains only intended distributable files.
+1. Run `npm test`.
+2. Check that `home/` contains only files meant to be public.
 3. Check examples and fixtures for credentials, personal data, and machine-specific paths.
 4. Describe checks that were skipped or require optional integrations.
 

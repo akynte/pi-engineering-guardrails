@@ -1,0 +1,6 @@
+#!/bin/sh
+# Local version control for the user-owned Pi configuration: `pi-config status|diff|log|commit -a ...`
+# Files stay in place; the repository is ~/.pi/config.git (no remote). Only allowlisted files are
+# tracked: everything else is ignored, so a new file needs `pi-config add -f <path>`.
+# Never add models.json, auth.json, trust.json, sessions, state or backups.
+exec git -C "$HOME" --git-dir="$HOME/.pi/config.git" --work-tree="$HOME" "$@"

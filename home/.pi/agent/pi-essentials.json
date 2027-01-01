@@ -1,0 +1,25 @@
+{
+  "mcp": false,
+  "web": {
+    "enabled": true,
+    "search": {
+      "provider": "auto",
+      "maxResults": 5,
+      "searxngUrl": "http://127.0.0.1:8888"
+    },
+    "fetch": {
+      "maxChars": 16000,
+      "jinaFallback": false
+    }
+  },
+  "subagents": {
+    "enabled": true,
+    "maxConcurrency": 1,
+    "maxParallel": 4,
+    "spawnBudget": 16,
+    "allowNested": false,
+    "herdr": false
+  },
+  "todos": true,
+  "questions": true
+}

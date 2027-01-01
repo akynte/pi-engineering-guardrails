@@ -1,0 +1,19 @@
+include:
+  - template: Security/SAST.gitlab-ci.yml
+stages: [build, test]
+variables:
+  GOFLAGS: "-mod=readonly"
+compile:
+  stage: build
+  script:
+    - go build ./...
+unit:
+  stage: test
+  needs: [compile]
+  services: [postgres:17]
+  script:
+    - go test ./...
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+.template:
+  script: [echo hidden]

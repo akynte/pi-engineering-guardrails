@@ -1,0 +1,9 @@
+{
+  "name": "pi-extensions",
+  "private": true,
+  "dependencies": {
+    "@rahularya01/pi-essentials": "^0.1.0",
+    "pi-token-usage": "^0.2.1",
+    "remote-pi": "^0.7.0"
+  }
+}

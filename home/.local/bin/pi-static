@@ -1,0 +1,30 @@
+#!/bin/sh
+# Pi for static inspection: the model gets read, grep, find and ls only.
+# No extensions except compaction-guard and output-cap, so: no subagents, web, MCP, Serena,
+# language-server installs or ledger writes. Project .pi resources are not loaded.
+# Not a sandbox: the tools can read any file you can, and your own `!` commands still run.
+ext=$HOME/.pi/agent/extensions
+for f in "$HOME/.local/bin/pi" "$ext/compaction-guard/index.ts" "$ext/output-cap/index.ts"; do
+  if [ ! -f "$f" ]; then
+    echo "pi-static: refusing to start: $f is missing." >&2
+    exit 1
+  fi
+done
+# Only these options pass through; any other could widen the restrictions.
+want=
+for a in "$@"; do
+  if [ -n "$want" ]; then
+    case "$a" in -*) echo "pi-static: $want needs a value." >&2; exit 2 ;; esac
+    want=
+    continue
+  fi
+  case "$a" in
+    --model|--thinking) want=$a ;;
+    -c|--continue|-r|--resume|-p|--print|--no-session|--verbose|-h|--help|-v|--version) ;;
+    -*) echo "pi-static: option not allowed: $a" >&2; exit 2 ;;
+  esac
+done
+export PI_RESTRICTED=1
+exec "$HOME/.local/bin/pi" --offline --no-approve --no-extensions --no-mcp \
+  -e "$ext/compaction-guard/index.ts" -e "$ext/output-cap/index.ts" \
+  --tools read,grep,find,ls,mcp__none__none "$@"

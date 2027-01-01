@@ -1,0 +1,608 @@
+#!/usr/bin/env node
+// pi-safe-update - validate a Pi release in isolation before activating it, and undo an activation.
+//
+//   pi-safe-update status
+//   pi-safe-update check [--prerelease]
+//   pi-safe-update test <version> [--source <dir>] [--prerelease]
+//   pi-safe-update apply <version> [--allow-downgrade]
+//   pi-safe-update rollback [--to <version>]
+//   pi-safe-update recover                 finish or undo an interrupted activation
+//   pi-safe-update baseline [-m msg]       refresh manifest, commit allowlisted config, tag, private backup
+//   pi-safe-update backup [--gpg-recipient <id> | --gpg-symmetric]
+//   pi-safe-update verify-backup [file]    restore into a temp dir and compare with the live configuration
+//   pi-safe-update restore-config <file> [--apply] [--overwrite-newer]
+//   pi-safe-update diff                    configuration changes since the last baseline tag
+//
+// It uses Pi's own managed layout (install/releases/<v>, install/current-version) and changes nothing
+// but current-version (written atomically, like Pi's own updater). No daemon, no Pi patches, no network
+// except the release metadata and, for `test`, the lock-pinned `npm ci` that Pi's own updater runs.
+// Settings, credentials, sessions and trust are never written by test, apply or rollback.
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import crypto from "node:crypto";
+import { spawnSync, execFileSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
+
+const HOME = process.env.PI_SAFE_UPDATE_HOME || os.homedir();
+const REAL_HOME = !process.env.PI_SAFE_UPDATE_HOME || fs.realpathSync(HOME) === fs.realpathSync(os.homedir());
+const A = path.join(HOME, ".pi", "agent");
+const I = path.join(A, "install"), R = path.join(I, "releases"), CURRENT = path.join(I, "current-version");
+const KG = path.join(I, "known-good"), CAND = path.join(I, "candidates");
+const SU = path.join(A, "safe-update"), STATE = path.join(SU, "state.json"), JOURNAL = path.join(SU, "journal.json");
+const GIT = path.join(HOME, ".pi", "config.git");
+const PRIV = process.env.PI_PRIVATE_BACKUP_DIR || path.join(HOME, ".pi-private-backup");
+const API = (process.env.PI_INSTALLER_API_BASE || "https://pi.dev/api/installer/releases").replace(/\/+$/, "");
+const LATEST_URL = process.env.PI_LATEST_URL || "https://pi.dev/api/latest-version";
+const PKG = "@earendil-works/pi-coding-agent";
+const VERSION_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
+const MIN_FREE = Number(process.env.PI_SAFE_UPDATE_MIN_FREE) || 3 * 1024 ** 3;
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const SUITE = path.join(A, "compat", "run.mjs");
+
+const out = (s = "") => console.log(s);
+class Fail extends Error {}
+const die = (m) => { throw new Fail(m); };
+const sha = (b) => crypto.createHash("sha256").update(b).digest("hex");
+const readJson = (f, d) => { try { return JSON.parse(fs.readFileSync(f, "utf8")); } catch { return d; } };
+const fsyncPath = (p, flags = "r") => { try { const fd = fs.openSync(p, flags); try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); } } catch { /* best effort (e.g. directory fsync unsupported) */ } };
+const writeAtomic = (f, text, mode) => { const t = `${f}.tmp.${process.pid}`; fs.writeFileSync(t, text, mode ? { mode } : undefined); fsyncPath(t, "r+"); fs.renameSync(t, f); fsyncPath(path.dirname(f)); };
+// A journal that exists but cannot be parsed is itself a sign of an interrupted write: never read it as "nothing pending".
+const readJournal = () => { if (!fs.existsSync(JOURNAL)) return null; try { return JSON.parse(fs.readFileSync(JOURNAL, "utf8")); } catch { return { op: "unknown", phase: "unreadable", from: null, to: null }; } };
+const sh = (cmd, args, o = {}) => { const r = spawnSync(cmd, args, { encoding: "utf8", ...o }); return { ...r, stdout: r.stdout ?? "", stderr: r.stderr ?? "", status: r.status ?? (r.error ? 127 : null) }; };
+// Always from HOME: `git ls-files` lists paths relative to, and only below, the current folder.
+const git = (...args) => sh("git", ["-C", HOME, "--git-dir", GIT, "--work-tree", HOME, ...args]);
+const rmrf = (p) => fs.rmSync(p, { recursive: true, force: true });
+const log = (m) => { fs.mkdirSync(SU, { recursive: true }); fs.appendFileSync(path.join(SU, "log.txt"), `${new Date().toISOString()} ${m}\n`); };
+
+// ---- versions ------------------------------------------------------------------------------------
+function parseV(v) { const m = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?/.exec(v); return m ? { n: [+m[1], +m[2], +m[3]], pre: m[4] ?? null } : null; }
+function cmpV(a, b) {
+	const x = parseV(a), y = parseV(b); if (!x || !y) die(`cannot compare "${a}" and "${b}"`);
+	for (let i = 0; i < 3; i++) if (x.n[i] !== y.n[i]) return x.n[i] < y.n[i] ? -1 : 1;
+	if (x.pre === y.pre) return 0; if (!x.pre) return 1; if (!y.pre) return -1;
+	const p = x.pre.split("."), q = y.pre.split(".");
+	for (let i = 0; i < Math.max(p.length, q.length); i++) {
+		if (p[i] === undefined) return -1; if (q[i] === undefined) return 1;
+		const pn = /^\d+$/.test(p[i]), qn = /^\d+$/.test(q[i]);
+		if (pn && qn) { if (+p[i] !== +q[i]) return +p[i] < +q[i] ? -1 : 1; } else if (p[i] !== q[i]) return p[i] < q[i] ? -1 : 1;
+	}
+	return 0;
+}
+const checkVersionArg = (v) => { if (!v || !VERSION_RE.test(v)) die(`"${v ?? ""}" is not a valid Pi version (expected x.y.z).`); return v; };
+const pkgDir = (rel) => path.join(rel, "node_modules", ...PKG.split("/"));
+const releaseVersion = (rel) => readJson(path.join(pkgDir(rel), "package.json"), {}).version;
+const currentVersion = () => { try { return fs.readFileSync(CURRENT, "utf8").trim(); } catch { return null; } };
+
+// ---- process, disk, lock -------------------------------------------------------------------------
+function freeBytes(dir) { const r = sh("df", ["-Pk", dir]); const n = Number(r.stdout.trim().split("\n").pop()?.split(/\s+/)[3]); return Number.isFinite(n) ? n * 1024 : null; }
+function runningPi() {
+	// Pi renames its process to "pi", so look at /proc: a process named pi whose environment (set by the
+	// launcher) points at this managed install root. Unreadable processes (other users) are skipped.
+	const rows = [];
+	let pids = []; try { pids = fs.readdirSync("/proc").filter((x) => /^\d+$/.test(x)); } catch { return rows; }
+	for (const pid of pids) {
+		if (Number(pid) === process.pid) continue;
+		try {
+			if (fs.readFileSync(`/proc/${pid}/comm`, "utf8").trim() !== "pi") continue;
+			const env = fs.readFileSync(`/proc/${pid}/environ`, "latin1").split("\0");
+			const root = env.find((e) => e.startsWith("PI_MANAGED_INSTALL_ROOT="))?.slice(24); if (root && path.resolve(root) === path.resolve(I)) rows.push({ pid: Number(pid) });
+		} catch { /* process ended or not ours */ }
+	}
+	return rows;
+}
+function alive(pid) { try { process.kill(pid, 0); return true; } catch (e) { return e.code === "EPERM"; } }
+function acquire() {
+	fs.mkdirSync(SU, { recursive: true, mode: 0o700 });
+	const lock = path.join(SU, "lock");
+	for (let i = 0; i < 2; i++) {
+		try { fs.mkdirSync(lock); fs.writeFileSync(path.join(lock, "pid"), String(process.pid)); break; }
+		catch (e) {
+			if (e.code !== "EEXIST") throw e;
+			let pid = 0; try { pid = Number(fs.readFileSync(path.join(lock, "pid"), "utf8").trim()); } catch { /* holder died before writing its pid */ }
+			if (pid && alive(pid)) die(`another pi-safe-update (pid ${pid}) is running.`);
+			rmrf(lock); // owner is gone: stale lock
+			if (i === 1) die("could not take the lock.");
+		}
+	}
+	const rel = () => rmrf(lock);
+	process.on("exit", rel); for (const s of ["SIGINT", "SIGTERM"]) process.on(s, () => { rel(); process.exit(130); });
+	// Pi's own updater (proper-lockfile) keeps a lock directory fresh while it works.
+	const native = path.join(I, "update.lock");
+	if (fs.existsSync(native) && Date.now() - fs.statSync(native).mtimeMs < 30000) die("a native `pi update` is running (install/update.lock is fresh). Wait for it to finish.");
+}
+function preflight({ needNpm = false } = {}) {
+	const problems = [];
+	const node = process.versions.node;
+	if (cmpV(node, "22.19.0") < 0) problems.push(`Node ${node} is older than Pi's minimum 22.19.0`);
+	for (const t of needNpm ? ["npm", "curl"] : ["curl"]) if (sh("sh", ["-c", `command -v ${t}`]).status !== 0) problems.push(`${t} is missing`);
+	const free = freeBytes(I); if (free !== null && free < MIN_FREE) problems.push(`only ${(free / 1024 ** 3).toFixed(1)} GiB free, need ${(MIN_FREE / 1024 ** 3).toFixed(0)}`);
+	if (!fs.existsSync(path.join(I, "managed-install.json"))) problems.push("not a managed Pi installation (install/managed-install.json missing)");
+	const j = readJournal(); if (j && j.phase !== "done") problems.push(`an activation was interrupted (${j.op} ${j.from} -> ${j.to}); run: pi-safe-update recover`);
+	if (problems.length) die(`prerequisites not met:\n  - ${problems.join("\n  - ")}`);
+}
+
+// ---- release directories -------------------------------------------------------------------------
+function treeDigest(dir) {
+	const h = crypto.createHash("sha256"); const walk = (d) => {
+		for (const e of fs.readdirSync(d, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : 1))) {
+			const p = path.join(d, e.name), rel = path.relative(dir, p);
+			if (e.isSymbolicLink()) h.update(`L ${rel} ${fs.readlinkSync(p)}\n`);
+			else if (e.isDirectory()) walk(p);
+			else if (e.isFile()) h.update(`F ${rel} ${fs.statSync(p).mode & 0o111 ? "x" : "-"} ${sha(fs.readFileSync(p))}\n`);
+		}
+	}; walk(dir); return h.digest("hex");
+}
+function smoke(rel, version) {
+	const bin = path.join(rel, "node_modules", ".bin", "pi");
+	if (!fs.existsSync(bin)) return `missing executable ${bin}`;
+	const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pi-smoke-"));
+	try {
+		const r = sh(bin, ["--version"], { env: { PATH: `${path.dirname(process.execPath)}:/usr/local/bin:/usr/bin:/bin`, HOME: tmp, PI_CODING_AGENT_DIR: path.join(tmp, "agent"), PI_OFFLINE: "1", PI_SKIP_VERSION_CHECK: "1" }, timeout: 60000 });
+		if (r.status !== 0) return `\`pi --version\` failed: ${(r.stderr || "").trim().split("\n")[0] || `exit ${r.status}`}`;
+		return r.stdout.trim() === version ? null : `\`pi --version\` printed "${r.stdout.trim()}", expected ${version}`;
+	} finally { rmrf(tmp); }
+}
+const copyTree = (src, dst, link = false) => { const r = sh("cp", [link ? "-al" : "-a", src, dst]); if (r.status !== 0) die(`copy failed: ${r.stderr.trim()}`); };
+
+// ---- release metadata ----------------------------------------------------------------------------
+function fetchText(url) {
+	const r = sh("curl", ["-fsSL", "--max-time", "20", "-A", "pi-safe-update", url]);
+	if (r.status !== 0) die(`could not fetch ${url}: ${(r.stderr || "").trim().split("\n")[0] || `curl exit ${r.status}`}`);
+	return r.stdout;
+}
+function latestRelease() { const j = JSON.parse(fetchText(LATEST_URL)); if (typeof j.version !== "string" || !VERSION_RE.test(j.version.trim())) die("the release service returned no valid version."); return { version: j.version.trim(), note: j.note }; }
+function changelogBetween(file, from, to) {
+	if (!fs.existsSync(file)) return [];
+	const parts = fs.readFileSync(file, "utf8").split(/^## \[/m).slice(1).map((s) => ({ v: s.slice(0, s.indexOf("]")), text: s }));
+	return parts.filter((p) => parseV(p.v) && cmpV(p.v, from) > 0 && cmpV(p.v, to) <= 0);
+}
+// Words that matter to this environment: extension API, trust, compaction, settings, subagents, MCP, model files.
+const RISK = /(breaking|extension|session_before_compact|context_with_system|compaction|tool_call|trust|approve|settings\.json|migrat|\bmcp\b|subagent|agent-dir|AGENTS\.md|models\.json|thinking|preserve_thinking|sandbox|PI_[A-Z_]+|skills?\b|packages?\b|managed install|current-version|self-update|session file|jsonl)/i;
+function showNotes(file, from, to) {
+	const secs = changelogBetween(file, from, to);
+	if (!secs.length) { out(`No changelog entries between ${from} and ${to} found in the release.`); return; }
+	out(`Release notes (${secs.map((s) => s.v).join(", ")}):`);
+	for (const s of secs) {
+		const breaking = /### Breaking Changes\n([\s\S]*?)(?=\n### |\n## |$)/.exec(s.text)?.[1]?.trim();
+		out(`  [${s.v}] ${breaking ? "BREAKING CHANGES:" : "no breaking-changes section"}`);
+		if (breaking) breaking.split("\n").filter(Boolean).forEach((l) => out(`      ${l.slice(0, 260)}`));
+	}
+	const hits = [];
+	for (const s of secs) for (const l of s.text.split("\n")) if (/^- /.test(l) && RISK.test(l) && !/### Breaking/.test(l)) hits.push(`[${s.v}] ${l.slice(0, 220)}`);
+	out(`Entries touching things this environment relies on (${hits.length}; read them, this is a keyword filter, not an analysis):`);
+	hits.slice(0, 25).forEach((l) => out(`  ${l}`)); if (hits.length > 25) out(`  ... ${hits.length - 25} more in ${file}`);
+}
+
+// ---- configuration digests and manifest ----------------------------------------------------------
+const CONFIG_PARTS = ["settings.json", "AGENTS.md", "agents", "extensions", "prompts", "skills", "mcp.json", "pi-essentials.json", "models.json", "compat", "docs", "npm/package.json", "npm/package-lock.json"];
+function listFiles(base, rel, acc = []) {
+	const p = path.join(base, rel); if (!fs.existsSync(p)) return acc;
+	const st = fs.lstatSync(p);
+	if (st.isDirectory()) { if (!/(^|\/)node_modules$/.test(rel)) for (const e of fs.readdirSync(p).sort()) listFiles(base, path.join(rel, e), acc); }
+	else if (!/\.bak[-.\w]*$/.test(rel) && !/(^|\/)__pycache__\//.test(rel) && !/\.pyc$/.test(rel) && !/(^|\/)\.lock$/.test(rel)) acc.push(rel);
+	return acc;
+}
+function configFiles() { return CONFIG_PARTS.flatMap((p) => listFiles(A, p)); }
+const entryHash = (base, rel) => { const p = path.join(base, rel); const st = fs.lstatSync(p); return st.isSymbolicLink() ? `L ${fs.readlinkSync(p)}` : sha(fs.readFileSync(p)); };
+// Everything the compatibility suite copies or relies on, plus what drifts independently: external skills,
+// the launcher, installed npm package versions and git package commits.
+function configDigest() {
+	const h = crypto.createHash("sha256");
+	for (const f of configFiles()) h.update(`${f} ${entryHash(A, f)}\n`);
+	for (const f of listFiles(HOME, ".agents/skills")) h.update(`~/${f} ${entryHash(HOME, f)}\n`);
+	if (fs.existsSync(path.join(A, "bin", "pi"))) h.update(`bin/pi ${entryHash(A, "bin/pi")}\n`);
+	for (const w of wrappers()) h.update(`.local/bin/${w} ${entryHash(path.join(HOME, ".local", "bin"), w)}\n`);
+	const nm = path.join(A, "npm", "node_modules");
+	if (fs.existsSync(nm)) for (const e of fs.readdirSync(nm).sort()) for (const d of e.startsWith("@") ? fs.readdirSync(path.join(nm, e)).sort().map((x) => path.join(e, x)) : [e]) h.update(`npm ${d} ${readJson(path.join(nm, d, "package.json"), {}).version ?? "?"}\n`);
+	for (const g of buildManifest().thirdParty.gitPackages) h.update(`git ${g.source} ${g.commit}\n`);
+	return h.digest("hex");
+}
+const wrappers = () => { const d = path.join(HOME, ".local", "bin"); return fs.existsSync(d) ? fs.readdirSync(d).filter((f) => /^(pi-.*|serena-langsync)$/.test(f) && (() => { try { return fs.statSync(path.join(d, f)).isFile(); } catch { return false; } })()).sort() : []; };
+const liveGuard = () => ["settings.json", "models.json", "auth.json", "mcp.json", "trust.json", "AGENTS.md"].map((f) => { const p = path.join(A, f); return fs.existsSync(p) ? sha(fs.readFileSync(p)) : "-"; }).join(",");
+
+function buildManifest() {
+	const ver = currentVersion();
+	const nodeV = process.versions.node;
+	const pkgs = readJson(path.join(A, "settings.json"), {}).packages ?? [];
+	const direct = Object.keys(readJson(path.join(A, "npm", "package.json"), { dependencies: {} }).dependencies);
+	const gitPkgs = []; const gdir = path.join(A, "git");
+	for (const host of fs.existsSync(gdir) ? fs.readdirSync(gdir).filter((x) => !x.startsWith(".")) : []) for (const org of fs.readdirSync(path.join(gdir, host))) for (const repo of fs.readdirSync(path.join(gdir, host, org))) {
+		const d = path.join(gdir, host, org, repo); const r = sh("git", ["-C", d, "rev-parse", "HEAD"]); const u = sh("git", ["-C", d, "config", "--get", "remote.origin.url"]);
+		gitPkgs.push({ source: `git:${host}/${org}/${repo}`, commit: r.stdout.trim() || null, remote: (u.stdout.trim() || "").replace(/:\/\/.*@/, "://") || null });
+	}
+	const uv = sh("uv", ["tool", "list"]).stdout.split("\n").filter((l) => /^\S+ v/.test(l)).map((l) => l.trim());
+	const bins = wrappers().map((w) => { const p = path.join(HOME, ".local", "bin", w); return { path: `~/.local/bin/${w}`, sha256: sha(fs.readFileSync(p)), mode: (fs.statSync(p).mode & 0o777).toString(8) }; });
+	const links = []; for (const p of [path.join(HOME, ".local", "bin", "pi"), path.join(HOME, ".local", "bin", "serena")]) if (fs.existsSync(p) || fs.lstatSync(p, { throwIfNoEntry: false })) links.push({ path: p.replace(HOME, "~"), target: fs.lstatSync(p).isSymbolicLink() ? fs.readlinkSync(p) : null });
+	const sens = ["auth.json", "models.json", "trust.json", "mcp.json", "models-store.json"].map((f) => ({ path: `~/.pi/agent/${f}`, mode: fs.existsSync(path.join(A, f)) ? (fs.statSync(path.join(A, f)).mode & 0o777).toString(8) : null, inGit: false, inPrivateBackup: f !== "models-store.json" }));
+	const tracked = git("ls-files").stdout.split("\n").filter(Boolean).filter((f) => fs.existsSync(path.join(HOME, f)) && f !== ".pi/agent/recovery/MANIFEST.json");
+	return {
+		schema: 1,
+		pi: { version: ver, installMethod: "managed install, layout releases-v1 (install/releases/<version>, install/current-version)", launcher: "~/.local/bin/pi -> ~/.pi/agent/bin/pi", package: PKG, engines: readJson(path.join(pkgDir(path.join(R, ver ?? "")), "package.json"), {}).engines ?? null, releaseLockSha256: ver && fs.existsSync(path.join(R, ver, "package-lock.json")) ? sha(fs.readFileSync(path.join(R, ver, "package-lock.json"))) : null },
+		runtime: { node: nodeV, nodeManager: process.execPath.includes("/fnm/") ? "fnm" : process.execPath.includes("/.nvm/") ? "nvm" : "other", npm: sh("npm", ["--version"]).stdout.trim() || null, git: sh("git", ["--version"]).stdout.trim(), bwrap: sh("bwrap", ["--version"]).stdout.trim() || null },
+		thirdParty: { settingsPackages: pkgs.map((p) => (typeof p === "string" ? p : p.source)), npmDirect: direct.map((d) => ({ name: d, version: readJson(path.join(A, "npm", "node_modules", d, "package.json"), {}).version ?? null })), gitPackages: gitPkgs, uvTools: uv, mcpCommands: Object.fromEntries(Object.entries(readJson(path.join(A, "mcp.json"), { mcpServers: {} }).mcpServers ?? {}).map(([k, v]) => [k, path.basename(String(v.command ?? ""))])) },
+		customExecutables: bins, symlinks: links,
+		locations: { agentDir: "~/.pi/agent", gitDir: "~/.pi/config.git (work tree: $HOME, allowlist: info/exclude is '*')", ledgerDir: "~/.pi/ledger and <project>/.pi/ledger", externalSkills: "~/.agents/skills (tracked subset, PROVENANCE.md)", privateBackup: "~/.pi-private-backup" },
+		sensitiveFiles: sens,
+		restoreOrder: ["1. Install Node (>= engines) and the managed Pi release for pi.version (installer or `pi-safe-update rollback`/known-good copy)", "2. git clone/restore ~/.pi/config.git from the private backup bundle, then `pi-config checkout -- .` for tracked files", "3. Restore sensitive files from the private backup (`pi-safe-update restore-config <archive> --apply`)", "4. Reinstall third-party packages at the recorded versions (`pi install`/npm ci in ~/.pi/agent/npm, clone git packages at the recorded commits)", "5. Reinstall uv tools (serena-agent) and system packages (bubblewrap, systemd, gitleaks optional)", "6. Run `pi-safe-update test <current version>` against the restored release to confirm"],
+		tracked: Object.fromEntries(tracked.map((f) => [f, sha(fs.readFileSync(path.join(HOME, f)))])),
+	};
+}
+const MANIFEST = path.join(A, "recovery", "MANIFEST.json");
+// Things that can change without anyone touching the Git baseline: runtime, npm/git/uv packages, wrappers.
+function driftVsManifest() {
+	const m = readJson(MANIFEST); if (!m) return ["no recovery manifest yet (run: pi-safe-update baseline)"];
+	const now = buildManifest(); const d = [];
+	if (m.runtime?.node !== now.runtime.node) d.push(`node ${m.runtime?.node} -> ${now.runtime.node}`);
+	if (m.pi?.version !== now.pi.version) d.push(`pi ${m.pi?.version} -> ${now.pi.version}`);
+	for (const p of now.thirdParty.npmDirect) { const o = m.thirdParty?.npmDirect?.find((x) => x.name === p.name); if (o?.version !== p.version) d.push(`npm ${p.name} ${o?.version ?? "new"} -> ${p.version}`); }
+	for (const g of now.thirdParty.gitPackages) { const o = m.thirdParty?.gitPackages?.find((x) => x.source === g.source); if (o?.commit !== g.commit) d.push(`${g.source} ${String(o?.commit).slice(0, 8)} -> ${String(g.commit).slice(0, 8)}`); }
+	for (const t of now.thirdParty.uvTools) if (!(m.thirdParty?.uvTools ?? []).includes(t)) d.push(`uv tool ${t} (manifest: ${(m.thirdParty?.uvTools ?? []).find((x) => x.split(" ")[0] === t.split(" ")[0]) ?? "absent"})`);
+	for (const b of now.customExecutables) { const o = m.customExecutables?.find((x) => x.path === b.path); if (o?.sha256 !== b.sha256) d.push(`${b.path} changed since the manifest`); }
+	return d;
+}
+
+// ---- commands ------------------------------------------------------------------------------------
+function cmdStatus() {
+	const cur = currentVersion(); const st = readJson(STATE, {}); const j = readJournal();
+	out(`Active release     : ${cur ?? "UNREADABLE (install/current-version)"}${cur && releaseVersion(path.join(R, cur)) !== cur ? "  !! release directory missing or mismatched" : ""}`);
+	const rel = fs.existsSync(R) ? fs.readdirSync(R).filter((x) => VERSION_RE.test(x)).sort(cmpV) : [];
+	out(`Installed releases : ${rel.join(", ") || "none"}`);
+	out(`Pinned known-good  : ${fs.existsSync(KG) ? fs.readdirSync(KG).filter((x) => VERSION_RE.test(x)).sort(cmpV).join(", ") || "none" : "none"}   (native updates may delete unpinned releases)`);
+	out(`Rollback target    : ${st.previous ?? "none recorded"}`);
+	const cands = fs.existsSync(CAND) ? fs.readdirSync(CAND) : []; out(`Prepared candidates: ${cands.map((c) => { const t = readJson(path.join(SU, "tests", `${c}.json`)); return `${c}${t?.verdict?.ok ? " (validated)" : " (not validated)"}`; }).join(", ") || "none"}`);
+	out(`Interrupted update : ${j && j.phase !== "done" ? `YES (${j.op} ${j.from} -> ${j.to}, phase ${j.phase}); run: pi-safe-update recover` : "no"}`);
+	const nat = fs.existsSync(path.join(I, "update.lock")) ? "native update lock present" : "none"; out(`Native updater     : ${nat}${fs.existsSync(I) && fs.existsSync(path.join(I, "staging")) && fs.readdirSync(path.join(I, "staging")).length ? "; leftover staging dirs (harmless, native cleans them)" : ""}`);
+	const run = runningPi(); out(`Running Pi sessions: ${run.length ? run.map((r) => `pid ${r.pid}`).join(", ") : "none"} (activation never interrupts them; they keep their release until restarted)`);
+	out(`Node               : ${process.versions.node} (${process.execPath})`);
+	const drift = driftVsManifest(); out(`Dependencies       : ${drift.length ? `${drift.length} difference(s) from the manifest:\n    ${drift.slice(0, 8).join("\n    ")}` : "match the recovery manifest"}`);
+	const free = freeBytes(I); out(`Free disk          : ${free ? (free / 1024 ** 3).toFixed(0) + " GiB" : "unknown"}`);
+	const dirty = git("status", "--short").stdout.split("\n").filter(Boolean); const tag = git("describe", "--tags", "--abbrev=0", "--match", "baseline-*").stdout.trim();
+	out(`Config baseline    : ${tag || "none"}; ${dirty.length} changed tracked file(s)${dirty.length ? " (pi-safe-update diff)" : ""}`);
+	const bk = fs.existsSync(PRIV) ? fs.readdirSync(PRIV).filter((f) => f.startsWith("pi-private-")).sort().pop() : null; out(`Private backup     : ${bk ? `${bk} (${Math.round((Date.now() - fs.statSync(path.join(PRIV, bk)).mtimeMs) / 3600000)} h old, ${bk.endsWith(".gpg") ? "encrypted" : "NOT encrypted: 0600 file in a 0700 directory"})` : "none; run: pi-safe-update backup"}`);
+}
+
+function cmdCheck(flags) {
+	const cur = currentVersion(); const latest = latestRelease();
+	out(`Installed: ${cur}`); out(`Latest   : ${latest.version}${latest.note ? `  (service note: ${latest.note})` : ""}`);
+	if (parseV(latest.version).pre && !flags.prerelease) { out("The service reports a prerelease; ignored (use --prerelease to consider it)."); return; }
+	const c = cmpV(latest.version, cur);
+	if (c <= 0) { out(c === 0 ? "Up to date." : "Installed version is newer than the latest published release."); return; }
+	let meta = "available";
+	try { const p = JSON.parse(fetchText(`${API}/${encodeURIComponent(latest.version)}/package.json`)); meta = `release metadata found (engines.node ${p.engines?.node ?? "?"}; node here ${process.versions.node})`; } catch (e) { meta = `release metadata not reachable: ${e.message}`; }
+	out(`A newer stable release exists: ${latest.version} - ${meta}`);
+	out(`Next: pi-safe-update test ${latest.version}   (prepares it in isolation and shows the release notes; nothing is activated)`);
+}
+
+function prepareCandidate(version, source) {
+	const dst = path.join(CAND, version);
+	if (fs.existsSync(dst)) rmrf(dst);
+	fs.mkdirSync(CAND, { recursive: true });
+	const tmp = fs.mkdtempSync(path.join(CAND, `.prep-${version}-`));
+	try {
+		if (source) { if (!fs.existsSync(path.join(source, "node_modules"))) die(`--source ${source} has no node_modules`); copyTree(`${source}/.`, tmp); }
+		else if (fs.existsSync(path.join(R, version)) && version !== currentVersion()) copyTree(`${path.join(R, version)}/.`, tmp);
+		else if (version === currentVersion()) copyTree(`${path.join(R, version)}/.`, tmp);
+		else {
+			// The same steps Pi's own updater takes: lock-pinned package files, then `npm ci` without scripts.
+			fs.writeFileSync(path.join(tmp, "package.json"), fetchText(`${API}/${encodeURIComponent(version)}/package.json`));
+			fs.writeFileSync(path.join(tmp, "package-lock.json"), fetchText(`${API}/${encodeURIComponent(version)}/package-lock.json`));
+			const r = sh("npm", ["ci", "--ignore-scripts", "--omit=dev", "--include=optional", "--no-fund", "--no-audit", "--loglevel=error", "--progress=false"], { cwd: tmp, stdio: ["ignore", "inherit", "inherit"], encoding: "utf8" });
+			if (r.status !== 0) die(`npm ci failed (exit ${r.status}); nothing was changed.`);
+		}
+		const got = releaseVersion(tmp); if (got !== version) die(`candidate contains Pi ${got ?? "?"}, not ${version}.`);
+		const s = smoke(tmp, version); if (s) die(`candidate does not start: ${s}`);
+		fs.renameSync(tmp, dst);
+	} catch (e) { rmrf(tmp); throw e; }
+	return dst;
+}
+
+function cmdTest(version, flags) {
+	checkVersionArg(version);
+	if (parseV(version).pre && !flags.prerelease) die(`${version} is a prerelease; add --prerelease to test it deliberately.`);
+	preflight({ needNpm: !flags.source && !fs.existsSync(path.join(R, version)) });
+	const cur = currentVersion(); const guardBefore = liveGuard(); const cfgBefore = configDigest();
+	out(`Preparing candidate ${version} in ${CAND} (the active release ${cur} is untouched)...`);
+	const dir = prepareCandidate(version, flags.source);
+	const digest = treeDigest(dir);
+	out(`Candidate tree digest ${digest.slice(0, 16)}...`);
+	showNotes(path.join(pkgDir(dir), "CHANGELOG.md"), cur, version);
+	out("\nRunning the compatibility suite against the candidate in an isolated HOME (stub model, fake MCP servers, copied configuration)...");
+	fs.mkdirSync(path.join(SU, "tests"), { recursive: true });
+	const jsonOut = path.join(SU, "tests", `${version}.suite.json`); rmrf(jsonOut);
+	let suiteCmd = [process.execPath, SUITE, "--release-dir", dir, "--version", version, "--json", jsonOut];
+	let override = false;
+	if (!REAL_HOME && process.env.PI_SAFE_UPDATE_SUITE) { suiteCmd = process.env.PI_SAFE_UPDATE_SUITE.split(" ").concat([dir, version, jsonOut]); override = true; out("(test hook: PI_SAFE_UPDATE_SUITE replaces the suite; only honoured with PI_SAFE_UPDATE_HOME)"); }
+	const r = sh(suiteCmd[0], suiteCmd.slice(1), { stdio: ["ignore", "inherit", "inherit"], env: { ...process.env, PI_SAFE_UPDATE_LIVE_HOME: HOME }, timeout: 20 * 60000 });
+	const suite = readJson(jsonOut); const problems = [];
+	if (!suite) problems.push("the compatibility suite did not produce a result (it could not run)");
+	else if (!suite.verdict?.ok) problems.push(`mandatory checks not passed: ${(suite.verdict?.blocking ?? []).join(", ")}`);
+	if (r.status !== 0 && suite?.verdict?.ok) problems.push(`suite exited ${r.status}`);
+	// Configuration restoration is itself a mandatory check.
+	const rs = restoreCheck(); out(`${rs.ok ? "PASS " : "FAIL "} [mandatory] config-restoration ${rs.detail}`); if (!rs.ok) problems.push(`config-restoration: ${rs.detail}`);
+	if (liveGuard() !== guardBefore) problems.push("live settings, credentials, models, trust or AGENTS.md changed while the test ran (something other than the test wrote them); result not trusted");
+	if (treeDigest(dir) !== digest) problems.push("the candidate changed during the test");
+	const verdict = { ok: problems.length === 0, problems };
+	const rec = { version, from: cur, at: new Date().toISOString(), treeDigest: digest, configDigest: cfgBefore, suiteOverride: override, suite: suite ? { results: suite.results, verdict: suite.verdict } : null, restore: rs, verdict };
+	writeAtomic(path.join(SU, "tests", `${version}.json`), JSON.stringify(rec, null, 2), 0o600);
+	out(""); out(verdict.ok ? `RESULT: ${version} is VALIDATED. Review the notes above, then: pi-safe-update apply ${version}` : `RESULT: ${version} is NOT validated:\n  - ${problems.join("\n  - ")}`);
+	out("Not covered by this suite (manual): " + (suite?.manual ?? []).length + " item(s); the list is also in docs/safe-update.md, 'Compatibility suite'.");
+	if (!verdict.ok) process.exitCode = 1;
+}
+
+function cmdApply(version, flags) {
+	checkVersionArg(version);
+	preflight();
+	const cur = currentVersion(); if (!cur) die("cannot read the current version.");
+	if (version === cur) die(`${version} is already active.`);
+	if (cmpV(version, cur) < 0 && !flags["allow-downgrade"]) die(`${version} is older than ${cur}; add --allow-downgrade if that is intended (rollback is the normal way back).`);
+	const rec = readJson(path.join(SU, "tests", `${version}.json`));
+	if (!rec?.verdict?.ok) die(`${version} has no passing validation. Run: pi-safe-update test ${version}`);
+	if (rec.from !== cur) die(`${version} was validated while ${rec.from} was active (now ${cur}). Re-run: pi-safe-update test ${version}`);
+	if (rec.suiteOverride && REAL_HOME) die("validation record came from a test hook; refusing.");
+	const cand = path.join(CAND, version); if (!fs.existsSync(cand)) die(`prepared candidate ${cand} is gone. Run: pi-safe-update test ${version}`);
+	if (treeDigest(cand) !== rec.treeDigest) die("the prepared candidate differs from the one that was tested (tree digest mismatch). Re-run the test.");
+	if (configDigest() !== rec.configDigest) die("the configuration changed since this candidate was tested. Re-run: pi-safe-update test " + version);
+	if (fs.existsSync(path.join(R, version)) && treeDigest(path.join(R, version)) !== rec.treeDigest) die(`install/releases/${version} exists and is not the validated candidate. Not overwriting it.`);
+	const running = runningPi(); if (running.length) out(`Note: ${running.length} Pi session(s) are running; they are not touched and keep using their release until restarted.`);
+	// 1. Keep the active release for rollback, outside the directory Pi's own updater prunes.
+	pin(cur);
+	log(`apply ${cur} -> ${version}`);
+	writeAtomic(JOURNAL, JSON.stringify({ op: "apply", from: cur, to: version, phase: "start", at: new Date().toISOString() }));
+	// 2. Move the validated tree into place (same filesystem: rename), then switch the pointer atomically.
+	if (!fs.existsSync(path.join(R, version))) fs.renameSync(cand, path.join(R, version)); else rmrf(cand);
+	writeAtomic(JOURNAL, JSON.stringify({ op: "apply", from: cur, to: version, phase: "moved" }));
+	writeAtomic(CURRENT, `${version}\n`);
+	writeAtomic(JOURNAL, JSON.stringify({ op: "apply", from: cur, to: version, phase: "switched" }));
+	// 3. The launcher a user would run must now start the new release; if not, undo.
+	const bad = launcherSmoke(version);
+	if (bad) { writeAtomic(CURRENT, `${cur}\n`); writeAtomic(JOURNAL, JSON.stringify({ op: "apply", from: cur, to: version, phase: "done", result: "reverted" })); die(`activation failed its smoke test (${bad}); reverted to ${cur}.`); }
+	writeAtomic(STATE, JSON.stringify({ ...readJson(STATE, {}), previous: cur, active: version, appliedAt: new Date().toISOString() }, null, 2));
+	writeAtomic(JOURNAL, JSON.stringify({ op: "apply", from: cur, to: version, phase: "done", result: "ok" }));
+	out(`Activated ${version}. Previous release ${cur} is pinned for rollback: pi-safe-update rollback`);
+	out("New Pi sessions use it; running sessions are unaffected. Settings, sessions and trust were not touched.");
+	out(`After you have used it: pi-safe-update baseline   (records ${version} as the known-good state).`);
+}
+function launcherSmoke(version) {
+	const launcher = path.join(A, "bin", "pi"); const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pi-smoke-"));
+	try { const r = sh(launcher, ["--version"], { env: { PATH: `${path.dirname(process.execPath)}:/usr/local/bin:/usr/bin:/bin`, HOME: tmp, PI_CODING_AGENT_DIR: path.join(tmp, "agent"), PI_OFFLINE: "1", PI_SKIP_VERSION_CHECK: "1" }, timeout: 60000 }); return r.status === 0 && r.stdout.trim() === version ? null : `launcher printed "${(r.stdout || r.stderr).trim().slice(0, 80)}"`; }
+	finally { rmrf(tmp); }
+}
+function pin(version) {
+	const dst = path.join(KG, version); if (fs.existsSync(dst)) { if (pinIntact(version)) return; rmrf(`${dst}.damaged`); fs.renameSync(dst, `${dst}.damaged`); }
+	const src = path.join(R, version); if (!fs.existsSync(src)) die(`cannot pin ${version}: release directory missing.`);
+	if (smoke(src, version)) die(`cannot pin ${version}: the active release does not start.`);
+	// A real copy, not hard links: an in-place write to the live release must not reach the pin.
+	fs.mkdirSync(KG, { recursive: true }); const tmp = `${dst}.tmp.${process.pid}`; rmrf(tmp); copyTree(src, tmp, false);
+	fs.writeFileSync(`${dst}.digest`, treeDigest(tmp)); fs.renameSync(tmp, dst);
+}
+const pinIntact = (v) => { const d = path.join(KG, v); try { return fs.existsSync(d) && fs.readFileSync(`${d}.digest`, "utf8").trim() === treeDigest(d) && !smoke(d, v); } catch { return false; } };
+function restoreFromPin(v, into) { if (!pinIntact(v)) die(`the pinned copy of ${v} is missing or damaged; cannot restore it.`); const tmp = `${into}.restore.${process.pid}`; rmrf(tmp); copyTree(path.join(KG, v), tmp, false); if (fs.existsSync(into)) fs.renameSync(into, `${into}.damaged-${Date.now()}`); fs.renameSync(tmp, into); }
+
+function cmdRollback(flags) {
+	acquireOnce(); const cur = currentVersion(); const st = readJson(STATE, {}); const j = readJournal();
+	if (j && j.phase !== "done") die(`an activation was interrupted (${j.op} ${j.from} -> ${j.to}, phase ${j.phase}). Run \`pi-safe-update recover\` first; a rollback now could pick the wrong release.`);
+	let target = flags.to ?? (st.active === cur ? st.previous : undefined); // a stale record (e.g. after a native update) is not trusted
+	if (!target) { const all = new Set([...(fs.existsSync(KG) ? fs.readdirSync(KG) : []), ...(fs.existsSync(R) ? fs.readdirSync(R) : [])].filter((v) => VERSION_RE.test(v) && v !== cur && cur && cmpV(v, cur) < 0)); target = [...all].sort(cmpV).pop(); }
+	if (!target) die("no rollback target is recorded or pinned. Use --to <version> with an installed release.");
+	checkVersionArg(target); if (target === cur) die(`${target} is already active.`);
+	const src = path.join(R, target);
+	if (!fs.existsSync(path.join(src, "node_modules", ".bin", "pi")) || smoke(src, target)) {
+		if (!pinIntact(target)) die(`release ${target} is neither installed intact nor pinned intact; cannot roll back to it.`);
+		out(`install/releases/${target} is missing or damaged; restoring it from the pinned copy.`);
+		restoreFromPin(target, src);
+	}
+	log(`rollback ${cur} -> ${target}`);
+	writeAtomic(JOURNAL, JSON.stringify({ op: "rollback", from: cur, to: target, phase: "start" }));
+	writeAtomic(CURRENT, `${target}\n`);
+	const bad = launcherSmoke(target);
+	if (bad) { writeAtomic(CURRENT, `${cur ?? target}\n`); writeAtomic(JOURNAL, JSON.stringify({ op: "rollback", from: cur, to: target, phase: "done", result: "failed, pointer restored" })); die(`the launcher does not start ${target} after switching (${bad}); pointer restored to ${cur}. See docs/safe-update.md, emergency recovery.`); }
+	writeAtomic(STATE, JSON.stringify({ ...st, previous: cur, active: target, appliedAt: new Date().toISOString() }, null, 2));
+	writeAtomic(JOURNAL, JSON.stringify({ op: "rollback", from: cur, to: target, phase: "done", result: "ok" }));
+	out(`Rolled back the Pi runtime ${cur} -> ${target}.`);
+	out("Only install/current-version changed. Configuration, extensions, settings and every session were left alone;");
+	out("to undo configuration changes use: pi-safe-update diff / restore-config (a separate decision).");
+}
+let locked = false; const acquireOnce = () => { if (!locked) { acquire(); locked = true; } };
+
+function cmdRecover() {
+	acquireOnce(); const j = readJournal();
+	if (!j || j.phase === "done") { out("Nothing to recover: no interrupted activation."); return; }
+	const cur = currentVersion();
+	if (j.phase === "unreadable") {
+		// The journal itself was torn. The pointer is only ever replaced by atomic rename, so trust it if the launcher starts.
+		const bad = cur ? launcherSmoke(cur) : "no current-version";
+		if (bad) die(`the journal is unreadable and the active release does not start (${bad}). Use the emergency recovery in docs/safe-update.md.`);
+		rmrf(JOURNAL); out(`The journal was unreadable; the active release ${cur} starts correctly, so it was discarded.`); return;
+	}
+	out(`Interrupted ${j.op}: ${j.from} -> ${j.to} (phase ${j.phase}); pointer is ${cur}.`);
+	const finish = (result) => writeAtomic(JOURNAL, JSON.stringify({ ...j, phase: "done", result }));
+	// The pointer is exactly the old or the new value (atomic rename). Either way end on a release that starts.
+	if (cur === j.to) {
+		let bad = smoke(path.join(R, j.to), j.to) ?? launcherSmoke(j.to);
+		if (bad && j.op === "rollback" && pinIntact(j.to)) { out(`${j.to} is damaged; restoring it from its pin.`); restoreFromPin(j.to, path.join(R, j.to)); bad = smoke(path.join(R, j.to), j.to) ?? launcherSmoke(j.to); }
+		if (!bad) { if (j.op === "apply") writeAtomic(STATE, JSON.stringify({ ...readJson(STATE, {}), previous: j.from, active: j.to }, null, 2)); else writeAtomic(STATE, JSON.stringify({ ...readJson(STATE, {}), previous: j.from, active: j.to }, null, 2)); finish("completed by recover"); out(`${j.to} starts correctly; the ${j.op} is complete.`); return; }
+		if (j.op === "rollback") die(`${j.to} does not start (${bad}) and cannot be restored; not returning to ${j.from} (the release you rolled back from). Use the emergency recovery in docs/safe-update.md.`);
+		out(`${j.to} does not start (${bad}); going back to ${j.from}.`);
+		if (!j.from) die("no previous release is recorded.");
+		const src = path.join(R, j.from); if (!fs.existsSync(src) || smoke(src, j.from)) restoreFromPin(j.from, src);
+		writeAtomic(CURRENT, `${j.from}\n`); finish("reverted by recover"); out(`Pointer is ${currentVersion()}.`); return;
+	}
+	// Pointer still on the old release: the interrupted step never took effect.
+	const bad = cur ? launcherSmoke(cur) : "no current-version";
+	if (bad) die(`the pointer is ${cur} but it does not start (${bad}). Use the emergency recovery in docs/safe-update.md.`);
+	finish("interrupted before the switch; nothing to undo"); out(`Pointer is ${cur} and starts correctly. Partial candidate files, if any, remain under install/candidates and can be deleted by hand.`);
+}
+
+// ---- configuration baseline, backup and restore --------------------------------------------------
+const RESTORABLE = [".pi/agent/auth.json", ".pi/agent/models.json", ".pi/agent/trust.json", ".pi/agent/mcp.json", ".serena/serena_config.yml"];
+const SENSITIVE_PATHS = ["auth.json", "models.json", "trust.json", "mcp.json"];
+const DENY = /(^|\/)(auth\.json|models\.json|models-store\.json|trust\.json|sessions\/|backups\/|\.env$|.*\.pem$|id_rsa|credentials|.*\.key$)/;
+const FIXTURE_OK = /^\.pi\/agent\/(extensions\/(verification-evidence|compaction-guard)\/tests\/|skills\/project-onboarding\/tests\/fixtures\/)/;
+// Exempt from the URL check only (fake logins such as user:pass in test data); gitleaks still scans these.
+const URL_FIXTURE_OK = /^\.pi\/agent\/(compat\/safe-update\.test\.mjs|skills\/security-audit\/deps\/scan-deps\.test\.cjs|(skills|extensions)\/[^/]+\/tests\/)/;
+const CRED_URL = /[a-z][a-z0-9+.-]*:\/\/[^\s@]*:[^\s]*@/i;
+function auditTracked() {
+	// Every problem returned here blocks a baseline. The audit fails closed: a scanner that is missing or errors is a problem.
+	const issues = []; const listed = git("ls-files", "-v"); const files = [], local = new Set();
+	if (listed.status !== 0) return [`git could not list the tracked files: ${listed.stderr.trim()}`];
+	for (const l of listed.stdout.split("\n").filter(Boolean)) { files.push(l.slice(2)); if (l[0] === "S") local.add(l.slice(2)); }
+	// What a baseline would commit: the file on disk, or for a skip-worktree file (local edits that git
+	// never commits, e.g. an API key in pi-essentials.json) the version in the index. null: nothing on disk.
+	const content = (f) => {
+		if (!local.has(f)) { const p = path.join(HOME, f); return fs.existsSync(p) && fs.statSync(p).isFile() ? fs.readFileSync(p) : null; }
+		const r = sh("git", ["-C", HOME, "--git-dir", GIT, "show", `:${f}`], { encoding: "buffer", maxBuffer: 1 << 28 });
+		if (r.status !== 0) { issues.push(`the committed version of ${f} could not be read`); return null; }
+		return r.stdout;
+	};
+	const bodies = new Map(files.map((f) => [f, content(f)]));
+	for (const f of files) {
+		if (DENY.test(f) && !FIXTURE_OK.test(f)) issues.push(`tracked file with a sensitive name: ${f}`);
+		const body = bodies.get(f); if (body && body.length < 2_000_000 && CRED_URL.test(body.toString("utf8")) && !URL_FIXTURE_OK.test(f)) issues.push(`credentials embedded in a URL in ${f}`);
+	}
+	if (sh("sh", ["-c", "command -v gitleaks"]).status !== 0) issues.push("gitleaks is not installed: the content scan cannot run (install it, or this baseline stays blocked)");
+	else {
+		const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pi-audit-")); try {
+			for (const [f, body] of bodies) { if (!body) continue; fs.mkdirSync(path.join(tmp, path.dirname(f)), { recursive: true }); fs.writeFileSync(path.join(tmp, f), body, { mode: 0o600 }); }
+			const rep = path.join(os.tmpdir(), `gl-${process.pid}.json`); rmrf(rep);
+			const r = sh("gitleaks", ["dir", "--no-banner", "--redact", "-f", "json", "-r", rep, tmp]);
+			if (![0, 1].includes(r.status) || !fs.existsSync(rep)) issues.push(`gitleaks failed to produce a report (exit ${r.status}); the content scan did not run`);
+			else for (const g of readJson(rep, [])) { const rel = path.relative(tmp, g.File); if (!FIXTURE_OK.test(rel) && !(g.RuleID === "generic-api-key" && rel === path.relative(HOME, MANIFEST))) issues.push(`gitleaks ${g.RuleID} in ${rel}:${g.StartLine}`); }
+			rmrf(rep);
+		} finally { rmrf(tmp); }
+	}
+	const remotes = git("remote", "-v").stdout.trim(); if (remotes) issues.push(`the config repository has a remote: ${remotes.split("\n")[0].replace(/:\/\/.*@/, "://")} (remove it: git remote remove <name>)`);
+	return issues;
+}
+function untracked() {
+	const files = new Set(git("ls-files").stdout.split("\n").filter(Boolean)); const miss = [];
+	for (const f of configFiles()) { const rel = path.join(".pi", "agent", f); if (!files.has(rel) && !/^(models|mcp)\.json$/.test(f)) miss.push(rel); }
+	for (const w of wrappers()) if (!files.has(`.local/bin/${w}`)) miss.push(`.local/bin/${w}`);
+	return miss;
+}
+function cmdDiff() { const tag = git("describe", "--tags", "--abbrev=0", "--match", "baseline-*").stdout.trim(); out(`Last baseline tag: ${tag || "none"}`); out(git("status", "--short").stdout || "(tracked files unchanged)"); const u = untracked(); if (u.length) { out("Files not tracked (excluded by the allowlist; add with `pi-config add -f <path>` if intentional):"); u.forEach((f) => out(`  ${f}`)); } if (tag) out(git("diff", "--stat", tag).stdout); }
+
+function cmdBaseline(flags) {
+	acquireOnce(); sweepPrivateTemps();
+	fs.mkdirSync(path.dirname(MANIFEST), { recursive: true }); fs.writeFileSync(MANIFEST, JSON.stringify(buildManifest(), null, 2) + "\n");
+	git("add", "-f", path.relative(HOME, MANIFEST)); // staged first so the audit below also scans it
+	const issues = auditTracked();
+	issues.forEach((i) => out(`audit: ${i}`));
+	if (issues.length) { git("reset", "-q", "--", path.relative(HOME, MANIFEST)); die("tracked-file audit found problems; not creating a baseline."); }
+	const u = untracked(); if (u.length) { out("These files are not in the baseline (allowlist is '*'). Add the intentional ones with `pi-config add -f <path>` and re-run:"); u.forEach((f) => out(`  ${f}`)); if (!flags.force) die("untracked configuration present; pass --force to baseline without them."); }
+	git("add", "-u");
+	const dirty = git("status", "--short").stdout.split("\n").filter((l) => /^[AMDR]/.test(l));
+	const stamp = new Date().toISOString().replace(/[-:T]/g, "").slice(0, 14).replace(/^(\d{8})(\d{6})$/, "$1-$2");
+	if (dirty.length) { const r = git("commit", "-q", "-m", flags.m ?? `Pi configuration baseline ${stamp}`); if (r.status !== 0) die(`commit failed: ${r.stderr.trim()}`); out(`Committed ${dirty.length} change(s).`); } else out("No tracked changes to commit.");
+	const curV = currentVersion(); if (curV && fs.existsSync(path.join(R, curV))) { pin(curV); out(`Pinned the active release ${curV} as known-good (outside the directory Pi's own updater prunes).`); }
+	let tag = `baseline-${stamp}`; for (let n = 2; git("rev-parse", "-q", "--verify", `refs/tags/${tag}`).status === 0; n++) tag = `baseline-${stamp}-${n}`; const t = git("tag", tag); if (t.status !== 0) die(`tag failed: ${t.stderr.trim()}`);
+	out(`Tag ${tag} -> ${git("rev-parse", "--short", "HEAD").stdout.trim()}`);
+	cmdBackup(flags);
+}
+
+function listPrivateFiles() { const f = SENSITIVE_PATHS.filter((n) => fs.existsSync(path.join(A, n))).map((n) => `.pi/agent/${n}`); for (const x of [".serena/serena_config.yml"]) if (fs.existsSync(path.join(HOME, x))) f.push(x); return f; }
+// Anything a killed backup/verify/restore left behind (plaintext copies of secrets). Only called while holding the lock.
+function sweepPrivateTemps() { if (!fs.existsSync(PRIV)) return; for (const e of fs.readdirSync(PRIV)) if (/^(\.(stage-|verify-|restore-|pi-private-.*\.tmp)|\.?dec-)/.test(e)) rmrf(path.join(PRIV, e)); }
+function cmdBackup(flags) {
+	acquireOnce(); fs.mkdirSync(PRIV, { recursive: true, mode: 0o700 }); fs.chmodSync(PRIV, 0o700); sweepPrivateTemps();
+	const stamp = new Date().toISOString().replace(/[-:]/g, "").replace(/\..*/, "").replace("T", "-");
+	const stage = fs.mkdtempSync(path.join(PRIV, ".stage-")); fs.chmodSync(stage, 0o700);
+	try {
+		const files = listPrivateFiles(); const pm = {};
+		for (const f of files) { const d = path.join(stage, "files", f); fs.mkdirSync(path.dirname(d), { recursive: true }); fs.copyFileSync(path.join(HOME, f), d); const st = fs.statSync(path.join(HOME, f)); fs.chmodSync(d, st.mode & 0o777); pm[f] = { mode: (st.mode & 0o777).toString(8), sha256: sha(fs.readFileSync(path.join(HOME, f))), mtimeMs: Math.round(st.mtimeMs) }; }
+		const b = git("bundle", "create", path.join(stage, "config.git.bundle"), "--all"); if (b.status !== 0) die(`git bundle failed: ${b.stderr.trim()}`);
+		// Everything the allowlist does not track but a rebuild needs to know: the public manifest plus checksums of sensitive files.
+		fs.writeFileSync(path.join(stage, "MANIFEST.json"), JSON.stringify(buildManifest(), null, 2));
+		fs.writeFileSync(path.join(stage, "PRIVATE-MANIFEST.json"), JSON.stringify({ schema: 1, createdAt: new Date().toISOString(), headCommit: git("rev-parse", "HEAD").stdout.trim(), baselineTag: git("describe", "--tags", "--abbrev=0", "--match", "baseline-*").stdout.trim(), files: pm }, null, 2));
+		let name = `pi-private-${stamp}.tar.gz`; const target = path.join(PRIV, name);
+		const tmpTar = path.join(PRIV, `.${name}.tmp`);
+		const r = sh("tar", ["-C", stage, "--owner=0", "--group=0", "-czf", tmpTar, "."]); if (r.status !== 0) die(`tar failed: ${r.stderr}`);
+		let final = target;
+		const recipient = flags["gpg-recipient"] ?? process.env.PI_BACKUP_GPG_RECIPIENT;
+		if (recipient || flags["gpg-symmetric"]) {
+			const g = sh("gpg", ["--batch", "--yes", ...(recipient ? ["--encrypt", "--recipient", recipient] : ["--symmetric", "--cipher-algo", "AES256"]), "-o", `${target}.gpg`, tmpTar], { stdio: ["inherit", "pipe", "pipe"] });
+			rmrf(tmpTar); if (g.status !== 0) { rmrf(`${target}.gpg`); die(`gpg failed: ${g.stderr.trim().split("\n")[0]}; no plaintext archive was kept.`); } final = `${target}.gpg`;
+		} else fs.renameSync(tmpTar, target);
+		fs.chmodSync(final, 0o600);
+		const v = verifyBackupFile(final, flags);
+		out(`Private backup: ${final} (${(fs.statSync(final).size / 1024).toFixed(0)} KiB, mode 600${final.endsWith(".gpg") ? ", gpg-encrypted" : ", NOT encrypted: protected by file permissions only; copy it somewhere you trust or use --gpg-recipient / --gpg-symmetric"})`);
+		out(`Verified by restoring into a temporary directory: ${v.ok ? "OK" : "FAILED"} ${v.detail}`);
+		if (!v.ok) { process.exitCode = 1; }
+	} finally { rmrf(stage); }
+}
+function extract(file, dst, flags = {}) {
+	fs.mkdirSync(dst, { recursive: true, mode: 0o700 }); let tar = file; let tmp;
+	if (file.endsWith(".gpg")) { tmp = path.join(dst, `.dec-${process.pid}.tar.gz`); const g = sh("gpg", ["--batch", "--yes", "-o", tmp, "--decrypt", file], { stdio: ["inherit", "pipe", "pipe"] }); if (g.status !== 0) die(`gpg could not decrypt: ${g.stderr.trim().split("\n")[0]}`); tar = tmp; }
+	try { const r = sh("tar", ["-C", dst, "--no-same-owner", "-xzf", tar]); if (r.status !== 0) die(`tar failed: ${r.stderr.trim()}`); } finally { if (tmp) rmrf(tmp); }
+}
+function verifyBackupFile(file, flags = {}) {
+	const tmp = fs.mkdtempSync(path.join(PRIV, ".verify-")); const bad = []; let drift = "";
+	try {
+		extract(file, tmp, flags);
+		const pm = readJson(path.join(tmp, "PRIVATE-MANIFEST.json")); if (!pm) return { ok: false, detail: "no private manifest in the archive" };
+		for (const [f, m] of Object.entries(pm.files)) { const d = path.join(tmp, "files", f); if (!fs.existsSync(d)) { bad.push(`${f} missing`); continue; } if (sha(fs.readFileSync(d)) !== m.sha256) bad.push(`${f} checksum`); if ((fs.statSync(d).mode & 0o777).toString(8) !== m.mode) bad.push(`${f} mode`); }
+		// Restoring the repository bundle into a scratch repository must reproduce HEAD and every tag.
+		const scratch = path.join(tmp, "repo"); const c = sh("git", ["clone", "-q", "--mirror", path.join(tmp, "config.git.bundle"), scratch]); if (c.status !== 0) bad.push(`bundle does not clone: ${c.stderr.trim().split("\n")[0]}`);
+		else { const head = sh("git", ["--git-dir", scratch, "rev-parse", "HEAD"]).stdout.trim(); if (head !== pm.headCommit) bad.push("restored repository HEAD differs from the one recorded"); const tags = sh("git", ["--git-dir", scratch, "tag"]).stdout.split("\n").filter(Boolean).length; const liveTags = git("tag").stdout.split("\n").filter(Boolean).length; if (tags < liveTags) bad.push(`restored repository has ${tags} tags, live has ${liveTags}`);
+			// The restored tracked tree must equal the live one for every file that has not changed since.
+			const wt = path.join(tmp, "wt"); fs.mkdirSync(wt); const co = sh("git", ["--git-dir", scratch, "--work-tree", wt, "checkout", "-q", pm.baselineTag || "HEAD", "--", "."]); if (co.status !== 0) bad.push("checkout of the restored baseline failed"); else { const mism = []; for (const f of git("ls-tree", "-r", "--name-only", pm.baselineTag || "HEAD").stdout.split("\n").filter(Boolean)) { const live = path.join(HOME, f); if (fs.existsSync(live) && sha(fs.readFileSync(live)) !== sha(fs.readFileSync(path.join(wt, f)))) mism.push(f); } if (mism.length) drift = `${mism.length} tracked file(s) changed since the baseline tag (${mism.slice(0, 3).join(", ")}${mism.length > 3 ? " ..." : ""}): run baseline to include them`; } }
+		const moved = Object.entries(pm.files).filter(([f, m]) => { const l = path.join(HOME, f); return !fs.existsSync(l) || sha(fs.readFileSync(l)) !== m.sha256; }).map(([f]) => f);
+		return { ok: bad.length === 0, detail: bad.length ? `- ${bad.join("; ")}` : `(${Object.keys(pm.files).length} private files, repository bundle, manifest${drift ? `; NOTE ${drift}` : ""}${moved.length ? `; NOTE ${moved.length} private file(s) changed since this backup (${moved.map((x) => path.basename(x)).join(", ")}): take a new one` : ""})` };
+	} finally { rmrf(tmp); }
+}
+function latestBackup() { const f = fs.existsSync(PRIV) ? fs.readdirSync(PRIV).filter((x) => /^pi-private-.*\.tar\.gz(\.gpg)?$/.test(x)).sort().pop() : null; return f ? path.join(PRIV, f) : null; }
+function cmdVerifyBackup(file, flags) { acquireOnce(); sweepPrivateTemps(); const f = file ?? latestBackup(); if (!f) die("no backup found; run: pi-safe-update backup"); fs.mkdirSync(PRIV, { recursive: true, mode: 0o700 }); const v = verifyBackupFile(f, flags); out(`${f}: ${v.ok ? "OK" : "FAILED"} ${v.detail}`); if (!v.ok) process.exitCode = 1; }
+function restoreCheck() {
+	// Config restoration check used by `test`: the latest private backup must restore cleanly and match.
+	const f = latestBackup(); if (!f) return { ok: false, detail: "no private backup exists (run: pi-safe-update backup)" };
+	try { const v = verifyBackupFile(f); const stale = v.ok ? "" : ""; return { ok: v.ok, detail: `${path.basename(f)} ${v.detail}${stale}` }; } catch (e) { return { ok: false, detail: String(e.message) }; }
+}
+function cmdRestoreConfig(file, flags) {
+	acquireOnce(); sweepPrivateTemps(); if (!file) die("usage: restore-config <archive> [--apply] [--overwrite-newer]");
+	fs.mkdirSync(PRIV, { recursive: true, mode: 0o700 });
+	const tmp = fs.mkdtempSync(path.join(PRIV, ".restore-")); fs.chmodSync(tmp, 0o700);
+	try {
+		extract(file, tmp, flags); const pm = readJson(path.join(tmp, "PRIVATE-MANIFEST.json")); if (!pm) die("archive has no private manifest.");
+		for (const [f, m] of Object.entries(pm.files)) {
+			if (!RESTORABLE.includes(f) || !/^[0-7]{3,4}$/.test(String(m.mode))) die(`archive lists a path or mode that restore-config does not restore (outside the home directory or not a private configuration file): ${f}`);
+			const x = path.join(tmp, "files", f); if (!fs.existsSync(x) || sha(fs.readFileSync(x)) !== m.sha256) die(`archive content for ${f} does not match its recorded checksum; nothing restored.`);
+		}
+		const plan = []; for (const [f, m] of Object.entries(pm.files)) { const live = path.join(HOME, f); const exists = fs.existsSync(live); const content = exists && sha(fs.readFileSync(live)) === m.sha256; const modeOk = exists && (fs.statSync(live).mode & 0o777).toString(8) === m.mode; const newer = exists && !content && fs.statSync(live).mtimeMs > m.mtimeMs + 1000; plan.push({ f, exists, content, modeOk, newer }); }
+		for (const p of plan) out(`${p.content && p.modeOk ? "same    " : p.content ? "mode    " : p.newer ? "NEWER   " : p.exists ? "differs " : "missing "} ${p.f}${p.newer ? "  (live file is newer than the backup; skipped unless --overwrite-newer)" : ""}${p.content && !p.modeOk ? "  (content equal, permissions differ)" : ""}`);
+		if (!flags.apply) { out("\nDry run. Nothing was written. Add --apply to restore the files listed above (never deletes anything; overwritten files are copied aside first)."); return; }
+		const aside = path.join(SU, `overwritten-${Date.now()}`); let n = 0;
+		for (const p of plan) {
+			const live = path.join(HOME, p.f);
+			if (p.content) { if (!p.modeOk) { fs.chmodSync(live, (parseInt(pm.files[p.f].mode, 8) & 0o777)); n++; } continue; }
+			if (p.newer && !flags["overwrite-newer"]) continue;
+			if (p.exists) { fs.mkdirSync(path.dirname(path.join(aside, p.f)), { recursive: true, mode: 0o700 }); fs.copyFileSync(live, path.join(aside, p.f)); }
+			fs.mkdirSync(path.dirname(live), { recursive: true }); const t = `${live}.restore.${process.pid}`; fs.copyFileSync(path.join(tmp, "files", p.f), t); fs.chmodSync(t, (parseInt(pm.files[p.f].mode, 8) & 0o777)); fs.renameSync(t, live); n++;
+		}
+		out(`Restored ${n} file(s).${fs.existsSync(aside) ? ` Previous versions saved in ${aside}.` : ""} Sessions, extensions and other configuration were not touched.`);
+		out("Tracked configuration (extensions, settings, skills) is restored with git, separately: pi-config checkout <baseline tag> -- <paths>");
+	} finally { rmrf(tmp); }
+}
+
+// ---- main ----------------------------------------------------------------------------------------
+function parseArgs(argv) { const pos = [], flags = {}; for (let i = 0; i < argv.length; i++) { const a = argv[i]; if (a === "-m") flags.m = argv[++i]; else if (a.startsWith("--")) { const k = a.slice(2); const takes = ["source", "to", "gpg-recipient"].includes(k); flags[k] = takes ? argv[++i] : true; } else pos.push(a); } return { pos, flags }; }
+function usage() { out(fs.readFileSync(fileURLToPath(import.meta.url), "utf8").split("\n").slice(1, 15).map((l) => l.replace(/^\/\/ ?/, "")).join("\n")); }
+const { pos, flags } = parseArgs(process.argv.slice(2));
+try {
+	const cmd = pos[0];
+	const MUTATING = new Set(["test", "apply", "rollback", "recover", "baseline", "backup", "restore-config"]);
+	if (MUTATING.has(cmd) && !["rollback", "recover", "baseline", "backup", "restore-config"].includes(cmd)) acquireOnce();
+	switch (cmd) {
+		case "status": cmdStatus(); break;
+		case "check": cmdCheck(flags); break;
+		case "test": cmdTest(pos[1], flags); break;
+		case "apply": cmdApply(pos[1], flags); break;
+		case "rollback": cmdRollback(flags); break;
+		case "recover": cmdRecover(); break;
+		case "baseline": cmdBaseline(flags); break;
+		case "backup": cmdBackup(flags); break;
+		case "verify-backup": cmdVerifyBackup(pos[1], flags); break;
+		case "restore-config": cmdRestoreConfig(pos[1], flags); break;
+		case "diff": cmdDiff(); break;
+		default: usage(); process.exitCode = cmd ? 2 : 0;
+	}
+} catch (e) { if (e instanceof Fail) { console.error(`pi-safe-update: ${e.message}`); process.exitCode = 1; } else throw e; }

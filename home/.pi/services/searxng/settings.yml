@@ -1,0 +1,15 @@
+use_default_settings:
+  engines:
+    # these need a contact address or fail to load
+    remove: [ahmia, torch, wikipedia, wikidata, openstreetmap]
+general:
+  enable_metrics: false
+server:
+  secret_key: "@SEARXNG_SECRET@"
+  limiter: false
+  image_proxy: false
+search:
+  formats: [html, json]   # pi-essentials needs json
+outgoing:
+  request_timeout: 5.0
+  max_request_timeout: 10.0

@@ -1,0 +1,417 @@
+"""pi-tool-run LIMIT GRACE COMMAND...  (R8 DESIGN PROTOTYPE, revision 3; not approved for use)
+
+Runs one Pi tool command, enforces the wall-clock limit, and makes cancellation complete.
+
+  main   the process Pi started; leader of its own session. COMMAND runs in the same process group,
+         so Pi's SIGKILL to that group stops main and most of the command at once.
+  guard  same session, own process group, so that SIGKILL does not reach it. It holds a pipe from
+         main. End of file without "done" means main was killed: it then kills every process left in
+         this session. If the guard itself disappears, main starts a new one.
+
+Only processes of this session are ever signalled. A program started with setsid is outside it.
+
+Every forced clean-up ends in one of three results. Only the first one means that nothing is left:
+  CLEANUP_CONFIRMED   a complete scan of the session found no process
+  CLEANUP_INCOMPLETE  processes were still there when the clean-up deadline passed
+  CLEANUP_UNVERIFIED  the process information could not be read, so the state is unknown
+Main reports the last two on stderr. The guard has no reader left after a cancellation, so it appends
+them to PI_TOOL_CLEANUP_LOG (default ~/.cache/pi-tool-run/cleanup.log). If that variable is set, the
+guard also records confirmed results.
+
+Exit status: the command's own; 124 time limit; 137 if SIGKILL was needed (or the command died of it);
+128+n stopped by signal n; 125 supervisor error; 126 refused to start.
+"""
+import json, os, re, select, signal, sys, time
+
+CLEANUP_LIMIT = 10.0  # seconds to keep killing before the result is INCOMPLETE
+GUARD_RESTARTS = 3
+CONFIRMED, INCOMPLETE, UNVERIFIED = "CLEANUP_CONFIRMED", "CLEANUP_INCOMPLETE", "CLEANUP_UNVERIFIED"
+STOP_SIGNALS = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
+
+
+def say(text):
+    try:
+        os.write(2, f"pi-bash-capped: {text}\n".encode(errors="replace"))
+    except OSError:
+        pass
+
+
+# ---------------------------------------------------------------- processes of one session
+
+def read_stat(pid):
+    """(name, state, session) of a process. Raises OSError; ProcessLookupError/FileNotFoundError = gone."""
+    with open(f"/proc/{pid}/stat", "rb") as f:
+        head, tail = f.read().rsplit(b")", 1)
+    state, _ppid, _pgrp, session = tail.split()[:4]
+    return head.split(b"(", 1)[1].decode(errors="replace"), state.decode(), int(session)
+
+
+def in_session(pid, sid):
+    """True or False; None if it cannot be determined."""
+    try:
+        _name, state, session = read_stat(pid)
+        return session == sid and state not in "ZX"
+    except (FileNotFoundError, ProcessLookupError):
+        return False
+    except (OSError, ValueError):
+        try:  # another user's hidden process is not evidence about our session
+            return None if os.stat(f"/proc/{pid}").st_uid == os.getuid() else False
+        except FileNotFoundError:
+            return False
+        except OSError:
+            return None
+
+
+def scan(sid, skip):
+    """(members, complete). complete is False if any relevant process could not be examined."""
+    try:
+        pids = [int(n) for n in os.listdir("/proc") if n.isdigit()]
+    except OSError:
+        return [], False
+    found, complete = [], bool(pids)
+    for pid in pids:
+        if pid in skip:
+            continue
+        state = in_session(pid, sid)
+        if state is None:
+            complete = False
+        elif state:
+            found.append(pid)
+    return found, complete
+
+
+def send(sid, skip, *signals):
+    """Signal each member. The pidfd is opened first and membership checked afterwards, so a reused
+    process number is never hit: a stale pidfd can only fail."""
+    found, complete = scan(sid, skip)
+    for pid in found:
+        try:
+            fd = os.pidfd_open(pid)
+        except OSError:
+            continue  # gone, or no descriptor available: the next scan decides
+        try:
+            if in_session(pid, sid):
+                for s in signals:
+                    signal.pidfd_send_signal(fd, s)
+        except OSError:
+            pass  # gone, or not permitted: the next scan decides
+        finally:
+            os.close(fd)
+    return found, complete
+
+
+def kill_all(sid, skip):
+    """SIGKILL until a complete scan finds nobody. Returns (result, remaining pids)."""
+    end = time.monotonic() + CLEANUP_LIMIT
+    while True:
+        found, complete = send(sid, skip, signal.SIGKILL)
+        if not found and complete:
+            return CONFIRMED, []
+        if time.monotonic() >= end:
+            return (INCOMPLETE if found else UNVERIFIED), found
+        time.sleep(0.01)
+
+
+def describe(pids):
+    out = []
+    for pid in pids[:8]:
+        try:
+            out.append(f"{pid} ({read_stat(pid)[0]})")
+        except (OSError, ValueError):
+            out.append(str(pid))
+    return ", ".join(out) + (f" and {len(pids) - 8} more" if len(pids) > 8 else "")
+
+
+def record(sid, result, remaining):
+    path = os.environ.get("PI_TOOL_CLEANUP_LOG")
+    if result == CONFIRMED and not path:
+        return
+    path = path or os.path.expanduser("~/.cache/pi-tool-run/cleanup.log")
+    line = {"time": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "session": sid, "result": result, "remaining": describe(remaining)}
+    try:
+        os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
+        os.write(fd, (json.dumps(line) + "\n").encode())
+        os.close(fd)
+    except OSError:
+        pass  # nobody is left to tell
+
+
+# ---------------------------------------------------------------- checks before anything starts
+
+def preflight():
+    """The reason why protection cannot work here, or None."""
+    for module, name in ((os, "pidfd_open"), (signal, "pidfd_send_signal"), (os, "waitstatus_to_exitcode")):
+        if not hasattr(module, name):
+            return f"this Python has no {module.__name__}.{name}"
+    me = os.getpid()
+    try:
+        fd = os.pidfd_open(me)
+        try:
+            signal.pidfd_send_signal(fd, 0)  # signal 0 checks permission and sends nothing
+        finally:
+            os.close(fd)
+    except OSError as e:
+        return f"process handles (pidfd) are not usable: {e.strerror}"
+    try:
+        if read_stat(me)[2] != os.getsid(0) or str(me) not in os.listdir("/proc"):
+            return "/proc does not describe this process correctly"
+    except (OSError, ValueError, IndexError) as e:
+        return f"process information in /proc is not readable: {getattr(e, 'strerror', None) or e}"
+    return None
+
+
+# ---------------------------------------------------------------- guard
+
+def guard_main(sid, watch, ready):
+    os.setpgid(0, 0)
+    for s in STOP_SIGNALS:
+        signal.signal(s, signal.SIG_IGN)
+    os.chdir("/")
+    null = os.open("/dev/null", os.O_RDWR)
+    for fd in (0, 1, 2):
+        os.dup2(null, fd)  # never hold Pi's output pipes open
+    os.write(ready, b"r")
+    os.close(ready)
+    r = select.select(watch, [], [])[0]
+    if os.read(r[0], 1) != b"d":
+        record(sid, *kill_all(sid, {os.getpid()}))
+    os._exit(0)
+
+
+class Guard:
+    def __init__(self, sid, watch):
+        r, self.done = os.pipe()
+        ready_r, ready_w = os.pipe()
+        self.pid = os.fork()
+        if not self.pid:
+            try:
+                os.close(self.done)
+                os.close(ready_r)
+                guard_main(sid, watch + [r], ready_w)
+            finally:
+                os._exit(1)
+        os.close(r)
+        os.close(ready_w)
+        ok = os.read(ready_r, 1) == b"r"
+        os.close(ready_r)
+        # The same operations the clean-up needs, tried on a second process of this session.
+        if not ok or not in_session(self.pid, sid):
+            raise OSError("the guard did not start")
+        self.fd = os.pidfd_open(self.pid)
+        signal.pidfd_send_signal(self.fd, 0)
+
+    def forget(self):
+        os.close(self.done)
+        os.close(self.fd)
+        os.waitpid(self.pid, 0)
+
+    def release(self):
+        try:
+            os.write(self.done, b"d")
+        except OSError:
+            pass
+
+
+# ---------------------------------------------------------------- main
+
+def seconds(text):
+    m = re.fullmatch(r"(\d+(?:\.\d*)?|\.\d+)([smhd]?)", text)
+    return float(m[1]) * {"": 1, "s": 1, "m": 60, "h": 3600, "d": 86400}[m[2]] if m else None
+
+
+class ScopeEvents:
+    """The kernel's memory events of the command's own scope. systemd removes the scope within a fraction of a
+    millisecond after its last process, so the file is opened while the command runs, read whenever the kernel
+    reports a change, and read once more at the end. kills is None if nothing could be read; final tells whether the
+    last attempt succeeded, because only then does 0 mean that no OOM kill happened."""
+    FILE, KEY = "memory.events", "oom_kill"
+
+    def __init__(self, child, expected):
+        self.child, self.fd, self.kills, self.final = child, None, None, False
+        self.search_until = time.monotonic() + 5 if expected else 0
+
+    @property
+    def searching(self):
+        return self.fd is None and time.monotonic() < self.search_until
+
+    def find(self):
+        def group(pid):
+            with open(f"/proc/{pid}/cgroup") as f:
+                return next(x[3:].strip() for x in f if x.startswith("0::"))
+        try:
+            path = group(self.child)
+            if path != group("self"):  # before that, systemd-run has not moved the command yet
+                self.search_until = 0
+                self.fd = os.open(f"/sys/fs/cgroup{path}/{self.FILE}", os.O_RDONLY)
+                self.read()
+        except (OSError, StopIteration, ValueError):
+            pass
+
+    def read(self):
+        self.final = False
+        try:
+            self.kills = int(dict(x.split() for x in os.pread(self.fd, 4096, 0).decode().splitlines())[self.KEY])
+            self.final = True
+        except (OSError, TypeError, KeyError, ValueError):
+            pass  # keep the last value that was read
+
+
+class Signalled(Exception):
+    pass
+
+
+def on_signal(n, _frame):
+    raise Signalled(n)
+
+
+def reap(child, limit):
+    """The command's exit code, or None if it is still not dead. Never blocks for longer than limit."""
+    end = time.monotonic() + limit
+    while True:
+        pid, status = os.waitpid(child, os.WNOHANG)
+        if pid:
+            code = os.waitstatus_to_exitcode(status)
+            return code if code >= 0 else 128 - code
+        if time.monotonic() >= end:
+            return None
+        time.sleep(0.01)
+
+
+def own_session(watch):
+    """Not started the way Pi does it (a terminal, a test): never treat the caller's session as ours."""
+    r, w = os.pipe()
+    pid = os.fork()
+    if pid:
+        os.close(r)
+        for s in STOP_SIGNALS:
+            signal.signal(s, lambda n, _f: os._exit(128 + n))  # closes w: the guard cleans up
+        code = os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
+        os._exit(code if code >= 0 else 128 - code)
+    os.close(w)
+    os.setsid()
+    watch.append(r)
+
+
+def main(argv):
+    limit, grace, cmd = seconds(argv[0]), seconds(argv[1]), argv[2:]
+    if limit is None or grace is None:
+        say(f"invalid time limit or grace period: {argv[0]}, {argv[1]}")
+        return 125
+    problem = preflight()
+    if problem:
+        say(f"refusing to run the command: {problem}. It could not be stopped reliably.")
+        return 126
+    watch = []
+    if os.getsid(0) != os.getpid():
+        own_session(watch)
+    sid = os.getpid()
+    try:
+        guard = Guard(sid, watch)
+    except OSError as e:
+        say(f"refusing to run the command: {e.strerror or e}")
+        return 126
+
+    child = os.fork()
+    if not child:
+        for s in (signal.SIGPIPE, signal.SIGXFSZ):
+            signal.signal(s, signal.SIG_DFL)  # Python ignores these; the command must not inherit that
+        try:
+            os.execvp(cmd[0], cmd)
+        except OSError as e:
+            say(f"{cmd[0]}: {e.strerror}")
+            os._exit(127 if isinstance(e, FileNotFoundError) else 126)
+
+    restarts, first = 0, signal.SIGTERM
+    events = ScopeEvents(child, os.path.basename(cmd[0]) == "systemd-run")
+    try:
+        for s in STOP_SIGNALS:
+            signal.signal(s, on_signal)
+        child_fd = os.pidfd_open(child)
+        end = time.monotonic() + limit if limit else None
+        while True:
+            left = None if end is None else max(0.0, end - time.monotonic())
+            if events.searching:
+                left = 0.005 if left is None else min(left, 0.005)
+            ready, _, changed = select.select([child_fd, guard.fd], [], [events.fd] if events.fd is not None else [], left)
+            if child_fd in ready:
+                events.read()
+                why = "ended"
+                break
+            if changed:
+                events.read()
+            if events.searching:
+                events.find()
+            if guard.fd not in ready:
+                if end is not None and time.monotonic() >= end:
+                    why = "limit"
+                    break
+                continue
+            # The guard is gone although nothing told it to stop. Replace it; signals wait meanwhile.
+            signal.pthread_sigmask(signal.SIG_BLOCK, STOP_SIGNALS)
+            guard.forget()
+            guard, restarts = None, restarts + 1
+            if restarts > GUARD_RESTARTS:
+                why = "unprotected"
+                break
+            guard = Guard(sid, watch)
+            signal.pthread_sigmask(signal.SIG_UNBLOCK, STOP_SIGNALS)
+    except Signalled as e:
+        why, first = "signal", e.args[0]
+    except OSError as e:
+        why = "unprotected"
+        say(f"supervisor error: {e.strerror or e}")
+    for s in STOP_SIGNALS:
+        signal.signal(s, signal.SIG_IGN)
+
+    if why == "ended":
+        code = reap(child, 1)
+        if code == 137:
+            if events.kills:
+                say(f"exit 137: the kernel's OOM killer ended {events.kills} process(es) in this command's memory-limited scope (PI_TOOL_MEM_MAX).")
+            else:
+                say("exit 137: this usually means SIGKILL. It was not the wall-clock limit; " +
+                    ("the memory limit did not cause it." if events.kills == 0 and events.final else "whether the memory limit caused it could not be determined."))
+        guard.release()
+        return code
+
+    # The command has to stop: ask the whole session, wait for all of it, then force.
+    skip = {sid, guard.pid} if guard else {sid}
+    send(sid, skip, first, signal.SIGCONT)
+    end = time.monotonic() + grace
+    while scan(sid, skip) != ([], True) and time.monotonic() < end:
+        time.sleep(0.02)
+    code = reap(child, 0)
+    forced = code is None
+    result, remaining = kill_all(sid, skip)
+    if forced:
+        reap(child, 1)
+    code = 137 if forced else {"limit": 124, "signal": 128 + first, "unprotected": 125}[why]
+    how = f"SIGKILL was needed after {argv[1]}s" if forced else "it ended after SIGTERM" if first == signal.SIGTERM else f"it ended after signal {int(first)}"
+    if why == "limit":
+        say(f"command stopped after the {argv[0]}s wall-clock limit (PI_TOOL_TIMEOUT); {how}. It may have been waiting on a named pipe "
+            "(FIFO), stdin, a lock or a network peer; check with e.g. find DIR -type p before reading every file in a directory.")
+    elif why == "signal":
+        say(f"command stopped because the wrapper received signal {int(first)}; {how}.")
+    else:
+        say(f"command stopped because its cancellation guard could not be kept running; {how}.")
+    if result == CONFIRMED:
+        if guard:
+            guard.release()
+    else:  # not releasing the guard makes it try once more when main exits, and write the result down
+        say(f"{result}: " + (f"still running: {describe(remaining)}" if remaining else "the remaining processes could not be determined") + ".")
+    return code
+
+
+def entry(argv):
+    try:
+        code = main(argv)
+        code = 125 if code is None else code
+    except BaseException as e:  # the guard is not released, so it stops whatever was started
+        say(f"supervisor error: {type(e).__name__}: {e}")
+        code = 125
+    os._exit(code)
+
+
+if __name__ == "__main__":
+    entry(sys.argv[1:])

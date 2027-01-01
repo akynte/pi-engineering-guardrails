@@ -1,11 +1,11 @@
 # Changelog
 
-## 0.1.0 — Experimental (unreleased)
+## 0.2.0
 
-- Add structured user questions and deterministic decision lifecycle tracking.
-- Add project ledger and compaction recovery extensions.
-- Add opt-in loop and output guards, verification evidence, and static-review restrictions.
-- Add the critical-change engineering workflow skill and initial Pi package metadata.
-- Verify unit tests and package loading/removal in an isolated Pi 1.12.0 agent directory.
+- Publish the complete setup as a mirror of the home directory under `home/`, with an installer.
+- Replace the earlier generalized extraction: extensions now behave as in daily use (for example, the loop guard and output cap are on by default).
+- Breaking: `pi install <repository URL>` is no longer supported; use `install.mjs`.
 
-This release is experimental. Review [known limitations](docs/limitations.md) before use. npm and GitHub publication have not occurred.
+## 0.1.0
+
+- Initial partial extraction as a Pi package.

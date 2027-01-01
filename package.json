@@ -1,35 +1,13 @@
 {
   "name": "pi-engineering-guardrails",
-  "version": "0.1.0",
-  "description": "Engineering workflows and explicit human decision controls for the Pi coding agent.",
+  "version": "0.2.0",
+  "private": true,
+  "description": "A complete Pi coding agent setup with engineering guardrails.",
   "license": "MIT",
   "type": "module",
-  "files": [
-    "extensions/",
-    "integrations/",
-    "schemas/",
-    "skills/",
-    "docs/",
-    "prompts/",
-    "README.md",
-    "LICENSE",
-    "CHANGELOG.md",
-    "THIRD_PARTY_NOTICES.md"
-  ],
-  "keywords": ["pi-package", "pi-coding-agent", "developer-tools", "requirements-engineering", "human-in-the-loop"],
   "repository": { "type": "git", "url": "https://github.com/akynte/pi-engineering-guardrails.git" },
   "engines": { "node": ">=22.19.0" },
-  "pi": {
-    "extensions": ["./extensions/*/index.ts"],
-    "skills": ["./skills/**/SKILL.md"],
-    "prompts": ["./prompts/*.md"]
-  },
   "scripts": {
-    "test": "node --experimental-strip-types --test extensions/*/tests/*.test.ts integrations/bash/tests/*.test.mjs",
-    "check:package": "npm pack --dry-run --json"
-  },
-  "peerDependencies": {
-    "@earendil-works/pi-coding-agent": "*",
-    "typebox": "*"
+    "test": "node test.mjs"
   }
 }

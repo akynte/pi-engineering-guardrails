@@ -1,0 +1,17 @@
+[Unit]
+Description=Remote Pi relay (self-hosted, private network address only)
+StartLimitIntervalSec=0
+
+[Service]
+# Fails until the private network has brought @RELAY_BIND_IP@ up; systemd then retries.
+ExecStartPre=-/usr/bin/docker rm -f remote-pi-relay
+ExecStart=/usr/bin/docker run --rm --init --name remote-pi-relay --stop-signal SIGINT \
+  --read-only --cap-drop ALL --security-opt no-new-privileges --memory 256m \
+  -e RUST_LOG=info -v remote-pi-data:/data \
+  -p @RELAY_BIND_IP@:17373:3000 remote-pi-relay:local
+ExecStop=/usr/bin/docker stop -t 5 remote-pi-relay
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=default.target

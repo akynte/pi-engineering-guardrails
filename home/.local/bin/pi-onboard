@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# pi-onboard [project-dir] [--related ../repoA ../repoB ...]
+# Creates AGENTS.md, .pi/ledger/TASK.md, .pi/settings.json, docs/adr/ in the project (never overwrites),
+# registers the project with Serena (and related repos), and prints next steps.
+set -euo pipefail
+T="$HOME/ai-coding-env/templates/project"
+DIR="${1:-.}"; shift || true
+DIR="$(cd "$DIR" && pwd)"
+RELATED=()
+if [[ "${1:-}" == "--related" ]]; then shift; RELATED=("$@"); fi
+copy() { if [[ -e "$DIR/$1" ]]; then echo "keep   $1"; else mkdir -p "$(dirname "$DIR/$1")"; cp "$T/$1" "$DIR/$1"; echo "create $1"; fi; }
+copy AGENTS.md; copy .pi/settings.json; copy .pi/ledger/TASK.md; copy docs/adr/0000-template.md
+if [[ -f "$DIR/.gitignore" ]] && ! grep -q "pi/ledger/checkpoints" "$DIR/.gitignore"; then cat "$T/.gitignore.append" >> "$DIR/.gitignore"; echo "append .gitignore"; fi
+# Serena project registration (creates .serena/project.yml; idempotent)
+if command -v serena >/dev/null; then
+  serena project create "$DIR" >/dev/null 2>&1 && echo "serena  registered $DIR" || echo "serena  already registered or create failed (non-fatal)"
+  for r in "${RELATED[@]:-}"; do [[ -n "$r" ]] || continue; rp="$(cd "$DIR/$r" 2>/dev/null && pwd || true)"; [[ -n "$rp" ]] && { serena project create "$rp" >/dev/null 2>&1 && echo "serena  registered related $rp" || echo "serena  related already registered: $rp"; }; done
+fi
+# Optional system graph (Code System Graph) — only if the binary exists
+if [[ -x "$HOME/ai-coding-env/tools/csgraph/bin/csgraph" && ! -f "$DIR/code-system-graph.yaml" ]]; then
+  (cd "$DIR" && "$HOME/ai-coding-env/tools/csgraph/bin/csgraph" init >/dev/null 2>&1 && echo "csgraph manifest created (edit repos: to add related repos; index with: csgraph sync --database .local/code-system-graph/graph.db)") || true
+fi
+cat <<MSG
+
+Next:
+  1. Edit $DIR/AGENTS.md (keep it short).
+  2. cd $DIR && pi          # trust the project when asked; Serena connects in the background
+  3. In pi: /skill:task-workflow for big tasks; /ledger show; /mcp to check servers.
+MSG

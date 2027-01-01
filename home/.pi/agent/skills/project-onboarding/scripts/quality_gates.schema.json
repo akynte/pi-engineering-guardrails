@@ -1,0 +1,107 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "quality_gates.schema.json",
+  "title": "quality_gates.py output",
+  "type": "object",
+  "required": ["schema_version", "repository", "discovery", "truncated_lists", "detected_ecosystems", "workspaces", "confirmed_gates",
+               "conditional_gates", "inferred_candidates", "recommended_missing_gates", "execution_dependencies",
+               "potential_side_effects", "unresolved_configuration", "limitations", "counts"],
+  "properties": {
+    "schema_version": {"const": "1.1"},
+    "repository": {
+      "type": "object",
+      "required": ["root", "name", "files_indexed"],
+      "properties": {
+        "root": {"type": "string"}, "name": {"type": "string"}, "git_head": {"type": ["string", "null"]},
+        "files_indexed": {"type": "integer", "minimum": 0},
+        "special_files_skipped": {"type": "integer", "minimum": 0},
+        "excluded_directories": {"type": "array", "items": {"type": "string"}}
+      }
+    },
+    "discovery": {
+      "type": "object",
+      "required": ["status", "gaps"],
+      "description": "no_known_gaps is not a proof of completeness.",
+      "properties": {"status": {"enum": ["partial", "no_known_gaps"]}, "gaps": {"type": "array", "items": {"type": "string"}}}
+    },
+    "truncated_lists": {
+      "type": "object",
+      "description": "Every list shortened in this output, by its path.",
+      "additionalProperties": {
+        "type": "object",
+        "required": ["total", "shown", "omitted"],
+        "properties": {"total": {"type": "integer"}, "shown": {"type": "integer"}, "omitted": {"type": "integer", "minimum": 1}}
+      }
+    },
+    "detected_ecosystems": {"type": "array", "items": {"type": "string"}},
+    "workspaces": {"type": "array", "items": {"type": "object", "required": ["path", "ecosystem", "manifest"]}},
+    "workspace_dependencies": {"type": "array", "items": {"type": "object", "required": ["from", "to", "kind"]}},
+    "confirmed_gates": {"type": "array", "items": {"$ref": "#/$defs/gate"}},
+    "conditional_gates": {"type": "array", "items": {"$ref": "#/$defs/gate"}},
+    "inferred_candidates": {"type": "array", "items": {"$ref": "#/$defs/gate"}},
+    "recommended_missing_gates": {
+      "type": "array",
+      "items": {"type": "object", "required": ["category", "reason", "example_tools", "note"],
+                "properties": {"example_tools": {"type": "array", "items": {"type": "string"}}}}
+    },
+    "execution_dependencies": {
+      "type": "array",
+      "items": {"type": "object", "required": ["before", "after", "kind", "source"]}
+    },
+    "dependency_cycles": {"type": "array", "items": {"type": "array", "items": {"type": "string"}}},
+    "potential_side_effects": {"type": "array", "items": {"type": "object", "required": ["id", "effects"]}},
+    "unresolved_configuration": {"type": "array", "items": {"type": "object", "required": ["file", "issue"]}},
+    "limitations": {"type": "array", "items": {"type": "string"}},
+    "counts": {"type": "object"},
+    "change_analysis": {
+      "type": "object",
+      "required": ["changed_files", "owning_modules", "dependent_modules", "relevant_gates", "possibly_relevant_gates",
+                   "dependency_information", "rejected_paths", "notes"],
+      "properties": {
+        "dependency_information": {"type": "string", "pattern": "^(single_module|partial|unknown):"},
+        "rejected_paths": {"type": "integer", "minimum": 0},
+        "notes": {"type": "array", "items": {"type": "string"}},
+        "verification_scope": {"$ref": "#/$defs/scope"}
+      }
+    },
+    "verification_scope": {"$ref": "#/$defs/scope"}
+  },
+  "$defs": {
+    "gate": {
+      "type": "object",
+      "required": ["id", "name", "classification", "categories", "working_directory", "command", "source", "in_ci",
+                   "local_execution", "prerequisites", "env_var_names", "external_services", "side_effects",
+                   "isolation_required", "conditions", "confidence"],
+      "properties": {
+        "id": {"type": "string"},
+        "classification": {"enum": ["confirmed_project", "confirmed_ci", "documented_manual", "inferred_candidate"]},
+        "categories": {"type": "array", "minItems": 1, "items": {"type": "string"}},
+        "ecosystem": {"type": ["string", "null"]},
+        "working_directory": {"type": "string"},
+        "command": {"type": ["string", "null"]},
+        "source": {"type": "object", "required": ["file"],
+                   "properties": {"file": {"type": "string"}, "line": {"type": ["integer", "null"]},
+                                  "key": {"type": ["string", "null"]}}},
+        "in_ci": {"type": "boolean"},
+        "local_execution": {"type": "string"},
+        "env_var_names": {"type": "array", "items": {"type": "string", "pattern": "^[A-Za-z0-9_.]+$"}},
+        "isolation_required": {"type": "boolean"},
+        "conditions": {"type": "array", "items": {"type": "string"}},
+        "confidence": {"enum": ["high", "medium", "low"]}
+      }
+    },
+    "scope": {
+      "type": "object",
+      "required": ["tier", "run_for_this_change", "run_for_this_change_total", "required_before_merge",
+                   "required_before_merge_total", "notes"],
+      "description": "Both id lists are always complete for what was discovered; they are never shortened.",
+      "properties": {
+        "tier": {"enum": ["trivial", "ordinary", "significant", "critical"]},
+        "run_for_this_change": {"type": "array", "items": {"type": "string"}},
+        "run_for_this_change_total": {"type": "integer", "minimum": 0},
+        "required_before_merge": {"type": "array", "items": {"type": "string"}},
+        "required_before_merge_total": {"type": "integer", "minimum": 0}
+      }
+    }
+  }
+}

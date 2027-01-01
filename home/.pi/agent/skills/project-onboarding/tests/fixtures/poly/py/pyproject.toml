@@ -1,0 +1,13 @@
+[project]
+name = "polypy"
+requires-python = ">=3.12"
+dependencies = ["hypothesis>=6"]
+
+[tool.ruff]
+line-length = 100
+
+[tool.pytest.ini_options]
+markers = ["integration: needs services"]
+
+[tool.hatch.envs.default.scripts]
+cov = "pytest --cov"

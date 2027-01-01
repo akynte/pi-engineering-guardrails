@@ -1,0 +1,38 @@
+{
+  "command": "@HOME@/.local/bin/serena",
+  "args": [
+    "start-mcp-server",
+    "--context",
+    "ide",
+    "--project-from-cwd",
+    "--agent-interface",
+    "tools",
+    "--enable-web-dashboard",
+    "false"
+  ],
+  "env": {
+    "SERENA_USAGE_REPORTING": "false",
+    "GOTOOLCHAIN": "local",
+    "RUSTUP_AUTO_INSTALL": "0"
+  },
+  "description": "Serena LSP code intelligence (language servers managed per project by serena-langsync). Direct: find_symbol, find_referencing_symbols, find_implementations, get_symbols_overview, get_diagnostics_for_file, search_for_pattern. Via tool_search: rename_symbol, replace_symbol_body, insert_before/after_symbol, find_declaration, write/read/list/edit_memory.",
+  "exposure": "deferred",
+  "toolExposure": {
+    "find_symbol": "direct",
+    "find_referencing_symbols": "direct",
+    "find_implementations": "direct",
+    "get_symbols_overview": "direct",
+    "get_diagnostics_for_file": "direct",
+    "search_for_pattern": "direct",
+    "onboarding": "hidden",
+    "initial_instructions": "hidden",
+    "safe_delete_symbol": "hidden",
+    "replace_in_files": "hidden",
+    "replace_content": "hidden",
+    "rename_memory": "hidden",
+    "delete_memory": "hidden",
+    "read_memory": "direct",
+    "list_memories": "direct",
+    "write_memory": "direct"
+  }
+}

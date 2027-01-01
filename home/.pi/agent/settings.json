@@ -1,0 +1,115 @@
+{
+  "$schema": "https://pi.dev/schemas/settings.schema.json",
+  "defaultProvider": "qwen4-local",
+  "defaultModel": "qwen4-35b-a3b-ud-iq3_s",
+  "defaultThinkingLevel": "xhigh",
+  "enabledModels": [
+    "strata/swift-1.5-iq3_xxs",
+    "openrouter/deepseek/deepseek-v4.1-flash-1017",
+    "bonsai-local/bonsai",
+    "qwen4-local/qwen4-35b-a3b-gsq-rco-iq3_xxs",
+    "qwen4-local/qwen4-35b-a3b-uncensored-q4_k_m",
+    "qwen4-local/qwen4-35b-a3b-uncensored-q4_k_m-1m",
+    "qwen4-local/qwen4-35b-a3b-ggml-q4_k_m-1m",
+    "qwen4-local/qwen4-35b-a3b-gsq-rco-iq3_xxs-1m",
+    "qwen4-local/swift-qwen4-35b-a3b-gsq-rco-iq3_xxs",
+    "qwen4-local/qwen4-35b-a3b-ud-iq3_s"
+  ],
+  "defaultTools": [
+    "+grep",
+    "+find",
+    "+ls",
+    "+tool_search"
+  ],
+  "httpIdleTimeoutMs": 900000,
+  "compaction": {
+    "enabled": true,
+    "reserveTokens": 16384,
+    "keepRecentTokens": 20000,
+    "modelOverrides": {
+      "strata/swift-1.5-iq3_xxs": {
+        "reserveTokens": 65536,
+        "keepRecentTokens": 100000
+      },
+      "strata/qwen3.8-flash-next-iq3_xxs": {
+        "reserveTokens": 65536,
+        "keepRecentTokens": 40000
+      },
+      "qwen4-local/qwen4-35b-a3b-uncensored-q4_k_m": {
+        "reserveTokens": 73728,
+        "keepRecentTokens": 40000
+      },
+      "qwen4-local/qwen4-35b-a3b-gsq-rco-iq3_xxs": {
+        "reserveTokens": 73728,
+        "keepRecentTokens": 40000
+      },
+      "qwen4-local/qwen4-35b-a3b-uncensored-q4_k_m-1m": {
+        "reserveTokens": 548576,
+        "keepRecentTokens": 60000
+      },
+      "qwen4-local/qwen4-35b-a3b-ggml-q4_k_m-1m": {
+        "reserveTokens": 548576,
+        "keepRecentTokens": 60000
+      },
+      "qwen4-local/qwen4-35b-a3b-gsq-rco-iq3_xxs-1m": {
+        "reserveTokens": 548576,
+        "keepRecentTokens": 60000
+      },
+      "qwen4-local/swift-qwen4-35b-a3b-gsq-rco-iq3_xxs": {
+        "reserveTokens": 400000,
+        "keepRecentTokens": 60000
+      },
+      "qwen4-local/qwen4-35b-a3b-ud-iq3_s": {
+        "reserveTokens": 300000,
+        "keepRecentTokens": 60000
+      }
+    }
+  },
+  "branchSummary": {
+    "reserveTokens": 65536
+  },
+  "packages": [
+    "npm:@rahularya01/pi-essentials",
+    {
+      "source": "git:github.com/obra/superpowers",
+      "extensions": [],
+      "skills": [
+        "!brainstorming",
+        "!using-superpowers",
+        "!test-driven-development",
+        "!writing-plans",
+        "!executing-plans",
+        "!subagent-driven-development",
+        "!dispatching-parallel-agents",
+        "!requesting-code-review",
+        "!using-git-worktrees",
+        "!finishing-a-development-branch",
+        "!verification-before-completion",
+        "!receiving-code-review",
+        "!writing-skills",
+        "!diagnosing-superpowers"
+      ]
+    },
+    "npm:pi-token-usage",
+    "npm:remote-pi@0.7.0"
+  ],
+  "lastChangelogVersion": "1.12.0",
+  "cacheWarming": "off",
+  "notices": {
+    "cacheMisses": true,
+    "cacheWarming": true,
+    "compactionCosts": true,
+    "reasoningDrops": true
+  },
+  "radiusIntroShown": true,
+  "shellPath": "~/.local/bin/pi-bash-capped",
+  "skills": [
+    "-@HOME@/.agents/skills/tdd",
+    "-@HOME@/.agents/skills/git-guardrails-claude-code",
+    "-@HOME@/.agents/skills/scaffold-exercises",
+    "-@HOME@/.agents/skills/find-skills"
+  ],
+  "extensions": [
+    "-extensions/verification-evidence/index.ts"
+  ]
+}

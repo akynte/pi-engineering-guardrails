@@ -1,0 +1,40 @@
+{
+  "mcpServers": {
+    "playwright": {
+      "command": "@NPX@",
+      "args": [
+        "-y",
+        "@playwright/mcp@0.0.83",
+        "--headless",
+        "--browser",
+        "chromium",
+        "--viewport-size",
+        "1280x800",
+        "--output-dir",
+        "/tmp/pi-playwright"
+      ],
+      "description": "Playwright browser automation: navigate, click, type, screenshots, accessibility snapshot, console/network messages, resize viewport. Use for UI verification of local dev servers.",
+      "exposure": "deferred"
+    },
+    "rea": {
+      "type": "stdio",
+      "command": "@NODE@",
+      "args": [
+        "@NPM_ROOT@/rea-agents/scripts/rea.mjs",
+        "mcp"
+      ],
+      "env": {
+        "HOPPER_LAUNCHER_PATH": "/opt/hopper/bin/Hopper",
+        "GHIDRA_INSTALL_DIR": "@HOME@/ghidra/ghidra_12.1.4_PUBLIC",
+        "JAVA_HOME": "/usr/lib/jvm/jdk-27.0.1.0.3-oracle-x64",
+        "REA_JADX_MCP_JAR": "@HOME@/.local/share/rea/android/jadx-headless-mcp-0.7.1-all.jar",
+        "REA_KUNA_COMMAND": "@HOME@/.local/share/rea/kuna/kuna-v1.986-linux-x86_64/kuna"
+      },
+      "timeout": 300,
+      "description": "REA reverse-engineering tools (229): native binaries via Ghidra 12.1.4 / Hopper / Kuna, Electron and JavaScript apps, .NET IL, Android APKs via JADX, PE/ELF/Go/Rust metadata, firmware, packet captures, recorded crashes, Frida runtime sessions, model artifacts, and browser observations. Results carry inline Evidence and coverage limits.",
+      "exposure": "deferred",
+      "enabled": false
+    }
+  },
+  "autoEnableCodemode": false
+}

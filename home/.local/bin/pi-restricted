@@ -1,0 +1,14 @@
+#!/bin/sh
+# Pi without automatic installs or automatic project-file writes: project resources untrusted,
+# no MCP servers (so no Serena), no subagents (their processes would start MCP servers), no
+# language-server installs, no ledger checkpoints.
+# This is not a sandbox: the model's own tools can still write. For read-only work add
+#   --tools read,grep,find,ls
+# pi-essentials applies ./.pi/pi-essentials.json even in untrusted folders, and that file can
+# enable MCP commands, private hosts and the third-party web fallback.
+if [ -e .pi/pi-essentials.json ]; then
+  echo "pi-restricted: refusing to start: $PWD/.pi/pi-essentials.json would override the restrictions." >&2
+  exit 1
+fi
+export PI_RESTRICTED=1
+exec "$HOME/.local/bin/pi" --no-approve --no-mcp --exclude-tools subagent,mcp "$@"

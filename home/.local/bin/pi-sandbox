@@ -1,0 +1,114 @@
+#!/bin/bash
+# pi-sandbox - Pi for normal project work, inside a bubblewrap filesystem sandbox.
+#
+#   cd ~/my-project && pi-sandbox [pi options]
+#
+# Contained: files and processes. The whole Pi process runs inside, so its tools, extensions, MCP
+# servers and subagents do too. Writable: the project (the Git top level), this project's Pi
+# sessions and a per-project cache. The rest of $HOME is absent, and so are /run (Docker, LXD,
+# systemd, keyring, SSH agent, desktop sockets) and other processes.
+# NOT contained: the network. The host network is shared (internet, LAN, every localhost service).
+# Files the agent writes in the project are ordinary files: hooks, build scripts or .pi/ content
+# written there run unrestricted if you later use them outside the sandbox.
+#
+# Changes to settings, trust and logins made inside are discarded: use `pi` for administration.
+# It never falls back to an unrestricted Pi. PI_SANDBOX_MEM (default 12G) caps the whole sandbox.
+set -euo pipefail
+umask 077
+die() { echo "pi-sandbox: refusing to start: $*" >&2; exit 1; }
+
+H=$(readlink -f "$HOME"); A=$H/.pi/agent
+[ "$(id -u)" != 0 ] || die "do not run it as root."
+for c in bwrap systemd-run git node sha256sum; do command -v "$c" >/dev/null || die "$c is missing."; done
+
+# --- project -------------------------------------------------------------------------------------
+cwd=$(pwd -P); proj=$cwd; d=$cwd
+while [ "$d" != / ]; do [ -e "$d/.git" ] && { proj=$d; break; }; d=$(dirname "$d"); done
+case "$H/" in "$proj"/*) die "$proj is or contains your home directory; start it in a project." ;; esac
+case "$proj/" in
+  "$H"/.*) die "$proj is in a hidden part of your home directory." ;;
+  "$H"/snap/*) die "$proj holds application data." ;;
+  "$H"/*|/srv/*|/opt/*|/mnt/*|/media/*|/tmp/?*|/var/tmp/?*) ;;
+  *) die "$proj is not a project location." ;;
+esac
+if [ -e "$proj/.git" ] && { [ ! -d "$proj/.git" ] || [ -L "$proj/.git" ]; }; then
+  die "$proj is a linked worktree or submodule; its Git data is outside the project. Use a normal clone."
+fi
+
+# --- private per-project state -------------------------------------------------------------------
+id=$(basename "$proj" | tr -c 'A-Za-z0-9._\n-' _)-$(printf %s "$proj" | sha256sum | cut -c1-12)
+cache=$H/.cache/pi-sandbox/$id
+enc=${cwd#/}; sess=$A/sessions/--${enc//[\/:]/-}--            # Pi's own naming (session-manager.js)
+mkdir -p "$sess"
+# Only $cache/home is mounted. Nothing below it is read or written from out here after it was
+# created, because a symlink planted inside would then be followed on the host.
+if [ ! -d "$cache/home" ]; then
+  mkdir -p "$cache/home.new"/{go,langsync}
+  cp "$H/.cache/serena-langsync/state.json" "$cache/home.new/langsync/" 2>/dev/null || true
+  mv "$cache/home.new" "$cache/home"
+fi
+stage=$(mktemp -d "${XDG_RUNTIME_DIR:?pi-sandbox: XDG_RUNTIME_DIR is not set}/pi-sandbox.XXXXXX")
+trap 'rm -rf -- "$stage"' EXIT
+# Copies: Pi may rewrite them, the originals stay as they are. No auth.json: cloud logins stay out.
+cp "$A/settings.json" "$A/models.json" "$stage/"
+P=$proj node -e '
+  const fs = require("fs"), path = require("path"); let t = {};
+  try { t = JSON.parse(fs.readFileSync(process.argv[1], "utf8")); } catch {}
+  const keep = {};                                     // this project and its parents only
+  for (let d = process.env.P; ; d = path.dirname(d)) { if (d in t) keep[d] = t[d]; if (d === path.dirname(d)) break; }
+  fs.writeFileSync(process.argv[2], JSON.stringify(keep));' "$A/trust.json" "$stage/trust.json"
+if [ -f "$H/.serena/serena_config.yml" ]; then       # without its secret and the list of other projects
+  sed -e '/^projects:/,$d' -e '/^auth_secret:/d' "$H/.serena/serena_config.yml" > "$stage/serena_config.yml"
+  echo 'projects: []' >> "$stage/serena_config.yml"
+fi
+: > "$stage/gitconfig"
+for k in user.name user.email init.defaultBranch; do
+  v=$(git config --global --get "$k" || true); [ -z "$v" ] || git config --file "$stage/gitconfig" "$k" "$v"
+done
+
+# --- mounts --------------------------------------------------------------------------------------
+b=(--die-with-parent --unshare-user --unshare-pid --unshare-ipc --unshare-uts --unshare-cgroup-try
+   --cap-drop ALL --proc /proc --dev /dev --tmpfs /dev/shm
+   --ro-bind /usr /usr --ro-bind /etc /etc --tmpfs /tmp --tmpfs /var/tmp --tmpfs /run)
+for l in bin sbin lib lib32 lib64; do
+  if [ -L "/$l" ]; then b+=(--symlink "$(readlink "/$l")" "/$l"); elif [ -d "/$l" ]; then b+=(--ro-bind "/$l" "/$l"); fi
+done
+[ ! -d /run/systemd/resolve ] || b+=(--ro-bind /run/systemd/resolve /run/systemd/resolve)
+ro() { [ ! -e "$1" ] || b+=(--ro-bind "$1" "${2:-$1}"); }
+b+=(--tmpfs "$H" --bind "$cache/home" "$H/.cache" --dir "$A" --bind "$stage" /run/pi-sandbox)
+ro "$H/.local/bin"; ro "$H/.local/share/uv"; ro "$H/.local/share/fnm/node-versions"; ro "$H/.nvm/versions"
+ro "$H/.local/share/mise/installs/node"
+ro "$H/.cargo/bin"; ro "$H/.rustup"; ro "$H/.serena/language_servers"
+ro "$H/go/pkg/mod/cache/download"; ro "$H/go/bin"
+ro "$H/.agents/skills"
+# The browsers only: Playwright keeps writable state next to them.
+for f in "$H"/.cache/ms-playwright/*-[0-9]*; do ro "$f"; done
+for f in AGENTS.md extensions agents prompts skills docs git npm bin install mcp.json pi-essentials.json; do ro "$A/$f"; done
+for f in settings.json models.json trust.json; do b+=(--symlink "/run/pi-sandbox/$f" "$A/$f"); done
+[ ! -f "$stage/serena_config.yml" ] || b+=(--symlink /run/pi-sandbox/serena_config.yml "$H/.serena/serena_config.yml")
+b+=(--symlink /run/pi-sandbox/gitconfig "$H/.gitconfig" --bind "$sess" "$sess" --bind "$proj" "$proj")
+# Git runs these on the host later; the agent has no business changing them.
+for f in config hooks; do
+  [ ! -L "$proj/.git/$f" ] || die "$proj/.git/$f is a symbolic link."
+  ro "$proj/.git/$f"
+done
+
+# --- environment: nothing is inherited except what is listed --------------------------------------
+nodebin=$(dirname "$(readlink -f "$(command -v node)")")
+b+=(--clearenv --setenv HOME "$H" --setenv USER "$(id -un)" --setenv LOGNAME "$(id -un)" --setenv SHELL /bin/bash
+    --setenv PATH "$nodebin:$H/.local/bin:$H/.cargo/bin:$H/go/bin:/usr/local/go/bin:/usr/local/bin:/usr/bin:/bin:$H/.cache/go/bin"
+    --setenv PI_SANDBOX 1 --setenv GOPATH "$H/.cache/go" --setenv CARGO_HOME "$H/.cache/cargo"
+    --setenv GOPROXY "file://$H/go/pkg/mod/cache/download,https://proxy.golang.org,direct"
+    --setenv npm_config_cache "$H/.cache/npm" --setenv SERENA_LANGSYNC_STATE "$H/.cache/langsync"
+    --setenv PI_LOOP_GUARD_LOG "$H/.cache/loop-guard-events.jsonl"
+    --setenv PI_COMPACTION_AUDIT "$H/.cache/maxtokens-events.jsonl"
+    --setenv PLAYWRIGHT_MCP_NO_SANDBOX true)     # Chromium cannot nest its own sandbox in this one
+for v in TERM COLORTERM LANG LC_ALL TZ; do [ -z "${!v:-}" ] || b+=(--setenv "$v" "${!v}"); done
+
+set -- "$A/bin/pi" "$@"
+[ -z "${PI_SANDBOX_EXEC:-}" ] || { shift; set -- /bin/bash -c "$PI_SANDBOX_EXEC"; }   # for checks
+
+# The memory cap is applied from outside: the systemd bus is not reachable inside.
+# --expand-environment=no: otherwise systemd-run rewrites $$ and ${NAME} in the options and prompts given here.
+systemd-run --user --scope --quiet --collect --expand-environment=no -p MemoryMax="${PI_SANDBOX_MEM:-12G}" -p MemorySwapMax=2G \
+  -p OOMPolicy=continue -- bwrap "${b[@]}" --chdir "$cwd" -- "$@"

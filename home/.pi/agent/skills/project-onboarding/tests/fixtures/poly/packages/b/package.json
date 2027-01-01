@@ -1,0 +1,1 @@
+{"name":"@poly/b","dependencies":{"@poly/a":"*"},"scripts":{"test":"vitest run"}}

@@ -1,0 +1,2 @@
+{"name": "poly", "private": true, "workspaces": ["packages/*"],
+ "scripts": {"lint": "eslint .", "pretest": "touch PWNED", "test": "vitest run", "postinstall": "touch PWNED", "typecheck": "tsc --noEmit"}}

@@ -1,0 +1,40 @@
+#!/usr/bin/env python3
+"""pi-recall: search Pi session transcripts for the current project (or --all) by regex."""
+import json, os, re, sys, glob, argparse
+ap = argparse.ArgumentParser()
+ap.add_argument("pattern"); ap.add_argument("--all", action="store_true", help="search every project")
+ap.add_argument("--cwd", default=os.getcwd()); ap.add_argument("-n", type=int, default=40, help="max hits")
+ap.add_argument("--context", type=int, default=240, help="chars of context around a hit")
+a = ap.parse_args()
+rx = re.compile(a.pattern, re.I)
+base = os.path.expanduser(os.environ.get("PI_CODING_AGENT_SESSION_DIR", "~/.pi/agent/sessions"))
+def proj_dir(cwd):
+    return "--" + cwd.strip("/").replace("/", "-") + "--"
+dirs = sorted(glob.glob(os.path.join(base, "*"))) if a.all else [os.path.join(base, proj_dir(os.path.abspath(a.cwd)))]
+hits = 0
+def text_of(msg):
+    c = msg.get("content")
+    if isinstance(c, str): return c
+    if isinstance(c, list): return "\n".join(p.get("text", "") for p in c if isinstance(p, dict) and p.get("type") == "text")
+    return ""
+for d in dirs:
+    for f in sorted(glob.glob(os.path.join(d, "*.jsonl")), reverse=True):
+        try:
+            with open(f, encoding="utf8", errors="replace") as fh:
+                for line in fh:
+                    try: e = json.loads(line)
+                    except Exception: continue
+                    if e.get("type") == "message":
+                        m = e.get("message", {}); role = m.get("role"); t = text_of(m)
+                    elif e.get("type") == "compaction":
+                        role = "compaction"; t = e.get("summary", "")
+                    else: continue
+                    if role not in ("user", "assistant", "compaction") or not t: continue
+                    mo = rx.search(t)
+                    if not mo: continue
+                    s = max(0, mo.start() - a.context // 2); snippet = t[s:s + a.context].replace("\n", " ")
+                    print(f"{os.path.basename(f)[:19]} [{role}] …{snippet}…")
+                    hits += 1
+                    if hits >= a.n: sys.exit(0)
+        except OSError: pass
+if hits == 0: print("no matches", file=sys.stderr); sys.exit(1)

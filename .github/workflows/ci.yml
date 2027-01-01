@@ -17,4 +17,4 @@ jobs:
           node-version: 24
           package-manager-cache: false
       - run: npm test
-      - run: npm pack --dry-run
+      - run: node install.mjs --target "$RUNNER_TEMP/home" --deps
